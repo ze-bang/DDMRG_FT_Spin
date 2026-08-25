@@ -10,8 +10,9 @@ from __future__ import annotations
 import numpy as np
 from scipy.linalg import expm
 
-from ..linalg.symtensor import SymTensor, tensordot
-from ..mps.mpo import MPO, MPOEnvironment, OneSiteEffH, TwoSiteEffH, split_two_site
+from ..linalg.symtensor import SymTensor, qr, svd, tensordot
+from ..mps.mpo import (MPO, MPOEnvironment, OneSiteEffH, TwoSiteEffH, ZeroSiteEffH,
+                       split_two_site)
 from ..mps.mps import MPS
 from .dmrg import two_site_theta
 from .krylov import lanczos_expm
@@ -169,12 +170,98 @@ def taylor_imaginary_step(psi: MPS, H: MPO, dtau: float, order: int = 4,
     return total
 
 
+def _tdvp1_half_sweep(psi: MPS, env: MPOEnvironment, dtau: float, direction: str,
+                      krylov_dim: int, cutoff: float = 1e-12) -> None:
+    r"""One single-site TDVP half sweep of :math:`e^{-\delta\tau H/2}`.
+
+    Each site is evolved *forward* by :math:`\delta\tau/2` with the single-site
+    effective Hamiltonian and each bond *backward* by the same amount with the
+    zero-site one, which is the standard TDVP1 integrator; a right sweep
+    followed by a left sweep is second order in :math:`\delta\tau`.
+
+    No two-site tensor appears anywhere, which is the point: the matvec drops
+    from :math:`O(\chi^3 D d^2)` to :math:`O(\chi^3 D d)` for the site and
+    :math:`O(\chi^3 D)` for the bond.  The bond dimension cannot *grow*, so this
+    is only correct once :math:`\chi` has stopped growing --
+    :func:`tdvp_imaginary_time` switches over on that condition rather than on a
+    step count.
+
+    **The bond split has to discard the numerical null space.**  In imaginary
+    time the backward step is :math:`e^{+\delta\tau H_0/2}`, which is unbounded:
+    any direction the state carries with negligible weight but a large effective
+    energy is amplified exponentially, and there is no truncation anywhere else
+    in the sweep to remove it.  Splitting with a plain QR (which keeps every
+    direction, however tiny) blows up within a handful of bonds -- measured on a
+    six-site cluster fresh out of the Taylor warm-up, the effective bond energy
+    ran to :math:`-4\times10^{3}` on a spectrum bounded by 4, and the norm to
+    :math:`10^{90}`.  The two-site integrator never sees this because its SVD
+    throws those directions away every step.  Hence an SVD with ``cutoff`` here
+    too: it can only shrink the bond, and only by discarding weight that is
+    already below the truncation threshold of the run.
+    """
+    L = psi.L
+    rng = range(L) if direction == "right" else range(L - 1, -1, -1)
+    psi.move_center_to(0 if direction == "right" else L - 1)
+    for i in rng:
+        t = lanczos_expm(OneSiteEffH(env, i).matvec, psi.get_T(i), -0.5 * dtau,
+                         n_max=krylov_dim)
+        psi.set_T(i, t)
+        env.del_LP(i + 1)
+        env.del_RP(i)
+        last = (i == L - 1) if direction == "right" else (i == 0)
+        if last:
+            psi.center = i
+            continue
+        if direction == "right":
+            m = t.combine_legs([["vL", "p"]])                 # [(vL.p), vR]
+            U, S, V, _err, _rn = svd(m, chi_max=None, cutoff=cutoff,
+                                     inner_labels=("vR", "vL"))
+            psi.set_T(i, U.split_legs([0]).iset_leg_labels(["vL", "p", "vR"]))
+            psi.center = i + 1
+            env.del_LP(i + 1)
+            env.del_RP(i + 1)
+            C = V.copy()
+            C.iscale_axis(S, 0)                               # [vL, vR]
+            C = lanczos_expm(ZeroSiteEffH(env, i + 1).matvec, C, +0.5 * dtau,
+                             n_max=krylov_dim)
+            nxt = tensordot(C, psi.get_T(i + 1), (["vR"], ["vL"]))
+            psi.set_T(i + 1, nxt.iset_leg_labels(["vL", "p", "vR"]))
+            env.del_LP(i + 2)
+            env.del_RP(i + 1)
+        else:
+            m = t.combine_legs([["p", "vR"]])                 # [vL, (p.vR)]
+            U, S, V, _err, _rn = svd(m, chi_max=None, cutoff=cutoff,
+                                     inner_labels=("vR", "vL"))
+            psi.set_T(i, V.split_legs([1]).iset_leg_labels(["vL", "p", "vR"]))
+            psi.center = i - 1
+            env.del_LP(i)
+            env.del_RP(i)
+            C = U.copy()
+            C.iscale_axis(S, 1)                               # [vL, vR]
+            C = lanczos_expm(ZeroSiteEffH(env, i).matvec, C, +0.5 * dtau,
+                             n_max=krylov_dim)
+            prv = tensordot(psi.get_T(i - 1), C, (["vR"], ["vL"]))
+            psi.set_T(i - 1, prv.iset_leg_labels(["vL", "p", "vR"]))
+            env.del_LP(i)
+            env.del_RP(i - 1)
+
+
 def tdvp_imaginary_time(psi: MPS, H: MPO, tau: float, dtau: float = 0.05,
                         chi_max: int = 200, cutoff: float = 1e-12,
                         normalize: bool = True, krylov_dim: int = 20, callback=None,
                         warmup_steps: int = 4, warmup_dtau: float | None = None,
-                        warmup_order: int = 4, warmup_chi: int = None):
+                        warmup_order: int = 4, warmup_chi: int = None,
+                        one_site: bool = False):
     r"""Two-site TDVP for :math:`e^{-\tau H}`: works for any MPO (long range, PBC).
+
+    ``one_site=True`` runs the **single-site** integrator instead: site forward
+    by :math:`\delta\tau/2`, bond backward by the same, no two-site tensor and
+    no SVD.  Per bond the matvec drops from :math:`O(\chi^3 D d^2)` to
+    :math:`O(\chi^3 D d) + O(\chi^3 D)`, roughly a factor :math:`d` -- 4 for a
+    purified spin-1/2.  It cannot change the bond dimension, so it is only
+    correct once :math:`\chi` has stopped growing; the caller
+    (:class:`~ddmrg_ft.algorithms.ladder.ThermalLadder`) switches on that
+    condition, not on a step count.
 
     Each two-site block is evolved forward by ``dtau/2`` and the shared single
     site backward, the standard symmetric 2TDVP sweep.  With a complete manifold
@@ -240,6 +327,17 @@ def tdvp_imaginary_time(psi: MPS, H: MPO, tau: float, dtau: float = 0.05,
     for step in range(n_steps):
         psi.canonical_form(chi_max=chi_max, cutoff=cutoff, normalize=False)
         env = MPOEnvironment(psi, H, psi)
+        if one_site:
+            _tdvp1_half_sweep(psi, env, dtau, "right", krylov_dim, cutoff)
+            _tdvp1_half_sweep(psi, env, dtau, "left", krylov_dim, cutoff)
+            if normalize:
+                psi.move_center_to(0, chi_max=chi_max, cutoff=cutoff)
+                n = psi.get_T(0).norm()
+                psi.set_T(0, psi.get_T(0) / n)
+                log_norm += np.log(n)
+            if callback is not None:
+                callback(step + 1, (step + 1) * dtau, psi, log_norm)
+            continue
         for direction, rng in (("right", range(L - 1)), ("left", range(L - 2, -1, -1))):
             for i in rng:
                 psi.move_center_to(i if direction == "right" else i + 1,

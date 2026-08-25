@@ -26,7 +26,7 @@ from ..linalg.charges import QTYPE, LegCharge, LegPipe, make_pipe
 from ..linalg.symtensor import SymTensor, qr, svd, tensordot, concat_legs
 from .mps import MPS
 
-__all__ = ["MPO", "MPOGraph", "MPOEnvironment", "identity_mpo", "TwoSiteEffH", "OneSiteEffH", "OverlapEnvironment", "variational_compress", "variational_apply", "zipup_apply",
+__all__ = ["MPO", "MPOGraph", "MPOEnvironment", "identity_mpo", "TwoSiteEffH", "OneSiteEffH", "OverlapEnvironment", "ZeroSiteEffH", "variational_compress", "variational_apply", "zipup_apply",
            "split_two_site", "mpo_add", "mpo_multiply"]
 
 
@@ -531,6 +531,26 @@ class OneSiteEffH:
         x = tensordot(self.W, x, (["wL", "p*"], ["wR", "p"]))           # p,wR,vR*,vR
         x = tensordot(x, self.RP, (["wR", "vR"], ["wL", "vL"]))         # p,vR*,vL*
         return x.transpose(["vR*", "p", "vL*"]).iset_leg_labels(["vL", "p", "vR"])
+
+
+class ZeroSiteEffH:
+    r"""Effective *bond* operator ``LP(i) - RP(i)`` -- no physical leg at all.
+
+    This is the piece single-site TDVP needs and the two-site algorithm never
+    forms: the backward evolution of the bond matrix :math:`C` that sits between
+    two isometries.  Its matvec costs :math:`O(\chi^3 D)` against
+    :math:`O(\chi^3 D d)` for one site and :math:`O(\chi^3 D d^2)` for two, which
+    is where 1TDVP's factor of roughly :math:`d` comes from.
+    """
+
+    def __init__(self, env: MPOEnvironment, i: int):
+        self.LP = env.get_LP(i)
+        self.RP = env.get_RP(i)
+
+    def matvec(self, C: SymTensor) -> SymTensor:
+        x = tensordot(self.LP, C, (["vR"], ["vL"]))                     # vR*,wR,vR
+        x = tensordot(x, self.RP, (["wR", "vR"], ["wL", "vL"]))         # vR*,vL*
+        return x.iset_leg_labels(["vL", "vR"])
 
 
 # ======================================================================

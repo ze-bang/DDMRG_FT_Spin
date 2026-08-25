@@ -61,12 +61,27 @@ class ThermalLadder:
         Taylor warm-up taken once at :math:`\tau = 0` (long-range models only):
         ``warmup_steps`` steps of ``min(dbeta/10, warmup_dtau_max)``.  The cap
         is not cosmetic -- see :meth:`_warmup`.
+    one_site_after : int or None
+        Switch to the single-site TDVP integrator once the state has been at
+        ``chi_max`` for this many consecutive steps -- see
+        :meth:`_use_one_site`.  **Default ``None``: two-site throughout.**
+        The single-site path is roughly a factor :math:`d` cheaper per bond and
+        is the obvious way to extend a ladder to lower temperature, but it is
+        not yet trusted: in imaginary time its backward bond step
+        :math:`e^{+\delta\tau H_0/2}` is unbounded, so it amplifies any
+        direction the state carries with negligible weight and a large
+        effective energy.  Splitting with a truncating SVD removes the ones the
+        warm-up leaves behind, but on a six-site test the effective bond energy
+        still ran outside the spectrum of :math:`H`, which the two-site
+        integrator never does.  Treat it as experimental until that is
+        understood; ``tests/test_tdvp1.py`` records the state of play.
     """
 
     def __init__(self, model, mode: str = "diff", sector=None, chi_max: int = 256,
                  cutoff: float = 1e-10, dbeta: float = 0.02, dbeta_max: float = None,
                  growth: float = 1.0, method: str = "auto", warmup_steps: int = 4,
-                 warmup_dtau_max: float = 2e-3, trotter_order: int = 4,
+                 warmup_dtau_max: float = 2e-3, one_site_after: int | None = None,
+                 trotter_order: int = 4,
                  verbose: bool = False):
         self.model = model
         self.pm = model.purify(mode)
@@ -78,6 +93,8 @@ class ThermalLadder:
         self.trotter_order = int(trotter_order)
         self.warmup_steps = int(warmup_steps)
         self.warmup_dtau_max = float(warmup_dtau_max)
+        self.one_site_after = one_site_after
+        self._at_cap = 0
         self.verbose = verbose
         if method == "auto":
             method = "tebd" if model.is_nearest_neighbour else "tdvp"
@@ -108,7 +125,7 @@ class ThermalLadder:
                 "dbeta": self.dbeta, "dbeta_max": self.dbeta_max,
                 "growth": self.growth, "method": self.method,
                 "mode": self.mode, "trunc_err": self.trunc_err,
-                "L": self.L, "d": self.d}
+                "at_cap": self._at_cap, "L": self.L, "d": self.d}
 
     def load_state_dict(self, d: dict) -> "ThermalLadder":
         self.beta = float(d["beta"])
@@ -116,6 +133,7 @@ class ThermalLadder:
         self.n_steps = int(d.get("n_steps", 0))
         self.warmed = bool(d.get("warmed", True))
         self.trunc_err = float(d.get("trunc_err", 0.0))
+        self._at_cap = int(d.get("at_cap", 0))
         return self
 
     # ------------------------------------------------------------------
@@ -213,6 +231,23 @@ class ThermalLadder:
                   f"dtau={dw:.5g} -> beta={self.beta:.6g}, chi={self.psi.max_chi}",
                   flush=True)
 
+    def _use_one_site(self) -> bool:
+        r"""Whether the next step may use the cheap single-site integrator.
+
+        Single-site TDVP cannot change the bond dimension, so it is wrong while
+        the state is still growing into ``chi_max`` -- but once the state has
+        been sitting at the cap for ``one_site_after`` consecutive steps, the
+        two-site algorithm is spending a factor of :math:`d` per matvec, plus an
+        SVD per bond, to re-discover a truncation it will make again anyway.
+
+        That regime is exactly the low-temperature tail, which is the part of
+        the ladder that costs and the part the campaign wants to extend.  Set
+        ``one_site_after=None`` to stay two-site throughout.
+        """
+        if self.one_site_after is None or self.method == "tebd":
+            return False
+        return self._at_cap >= int(self.one_site_after)
+
     def _evolve(self, dtau_total: float) -> None:
         """Advance imaginary time by ``dtau_total`` (i.e. beta by 2*dtau_total)."""
         if self.method == "tebd":
@@ -222,9 +257,11 @@ class ThermalLadder:
         else:
             self.psi, info = tdvp_imaginary_time(
                 self.psi, self.pm.H_P, dtau_total, dtau=dtau_total,
-                chi_max=self.chi_max, cutoff=self.cutoff, warmup_steps=0)
+                chi_max=self.chi_max, cutoff=self.cutoff, warmup_steps=0,
+                one_site=self._use_one_site())
         self.log_norm += info["log_norm"]
         self.trunc_err += float(info.get("trunc_err", 0.0))
+        self._at_cap = (self._at_cap + 1) if self.psi.max_chi >= self.chi_max else 0
 
     def advance_to(self, beta_target: float, deadline: float = None,
                    on_step=None) -> bool:
@@ -263,9 +300,15 @@ class ThermalLadder:
         return True
 
     # ------------------------------------------------------------------
-    def save(self, path) -> str:
+    def save(self, path, extra: dict | None = None) -> str:
+        """Write the checkpoint.  ``extra`` is merged into its metadata -- pass
+        ``{'energy': ...}`` on a rung so that a later run can read it back
+        without re-contracting."""
         from ..io import save_mps
-        return save_mps(path, self.psi, self.state_dict())
+        meta = self.state_dict()
+        if extra:
+            meta.update(extra)
+        return save_mps(path, self.psi, meta)
 
     @classmethod
     def load(cls, path, model, **kw) -> "ThermalLadder":
