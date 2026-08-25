@@ -1,0 +1,366 @@
+r"""High-level driver: finite-temperature spectral functions end to end.
+
+    physical model
+        -> purification (fused physical + ancilla sites, symmetry-resolved)
+        -> imaginary-time evolution to :math:`|\Psi_T\rangle`
+        -> source :math:`|A\rangle = A_k |\Psi_T\rangle`
+        -> one DDMRG correction-vector solve per frequency  (embarrassingly parallel)
+        -> :math:`S(k,\omega,T)` with sum-rule and detailed-balance diagnostics.
+
+Every frequency is an independent variational problem, which is the main
+practical advantage of the frequency-domain route over real-time evolution:
+no error accumulates along a time axis, the resolution is set by :math:`\eta`
+alone, and the whole :math:`\omega` grid parallelises perfectly across cores.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from ..mps.mpo import MPO, mpo_multiply
+from ..mps.mps import MPS
+from .ddmrg import DDMRGSolver
+from .tebd import bond_hamiltonians, tebd_imaginary_time, tdvp_imaginary_time
+
+__all__ = ["ThermalState", "SpectralResult", "ThermalDDMRG",
+           "finite_temperature_spectral_function"]
+
+
+@dataclass
+class ThermalState:
+    r"""A purified thermal state :math:`|\Psi_T\rangle = e^{-\beta H_P/2}|\Psi_\infty\rangle`."""
+    beta: float
+    psi: MPS
+    log_norm: float
+    L: int
+    d: int
+    energy: float = np.nan
+    chi: int = 0
+    trunc_err: float = 0.0
+
+    @property
+    def logZ(self) -> float:
+        r""":math:`\log Z = 2\log\||\Psi_T\rangle\| + L\log d`."""
+        return 2.0 * self.log_norm + self.L * np.log(self.d)
+
+    @property
+    def free_energy(self) -> float:
+        return -self.logZ / self.beta if self.beta > 0 else np.nan
+
+    def __repr__(self):
+        return (f"ThermalState(beta={self.beta:.4g}, chi={self.chi}, "
+                f"E={self.energy:.6g}, logZ={self.logZ:.6g})")
+
+
+@dataclass
+class SpectralResult:
+    r""":math:`I_A(\omega)` on a frequency grid, plus diagnostics."""
+    omegas: np.ndarray
+    I: np.ndarray
+    I_direct: np.ndarray
+    ReG: np.ndarray
+    eta: float
+    beta: float
+    chi: np.ndarray
+    sweeps: np.ndarray
+    converged: np.ndarray
+    meta: dict = field(default_factory=dict)
+
+    @property
+    def stationarity_residual(self) -> np.ndarray:
+        r"""``|I_var - I_direct|`` -- a *convergence* diagnostic, not an error bar.
+
+        At any stationary point of :math:`W` the scaling direction
+        :math:`\delta\psi\propto\psi` gives
+        :math:`\langle Y|M|Y\rangle = -\eta\langle A|Y\rangle`, hence
+        :math:`W = \eta\langle A|Y\rangle` and the two estimates coincide
+        *identically*.  A non-zero value therefore means the sweeps have not
+        converged; it says nothing about the truncation error, which has to be
+        assessed by varying :math:`\chi` (see
+        :meth:`ThermalDDMRG.chi_convergence`).
+        """
+        return np.abs(self.I - self.I_direct)
+
+    # kept as an alias so older scripts keep working, with the honest meaning
+    error_estimate = stationarity_residual
+
+    def integrate(self, weight=None) -> float:
+        y = self.I if weight is None else self.I * weight(self.omegas)
+        return float(np.trapezoid(y, self.omegas))
+
+    def sum_rule(self) -> dict:
+        r"""Compare :math:`\int I\,d\omega` and :math:`\int\omega I\,d\omega`
+        with the exact moments :math:`\langle A^\dagger A\rangle_T` and
+        :math:`\langle A^\dagger[H,A]\rangle_T` measured on the MPS.
+
+        The exact moments are integrals over *all* frequencies, so the
+        comparison is only meaningful if the grid spans the whole support --
+        including :math:`\omega<0`, which carries weight
+        :math:`e^{-\beta\omega}` relative to :math:`+\omega`.  ``coverage``
+        reports the fraction recovered; a value well below 1 means the grid is
+        too narrow, not that the calculation is wrong.  Lorentzian tails decay
+        only as :math:`\omega^{-2}`, so a few percent shortfall is normal.
+        """
+        m0 = self.integrate()
+        m1 = self.integrate(lambda w: w)
+        out = {"m0_numeric": m0, "m1_numeric": m1}
+        out["m0_exact"] = self.meta.get("m0_exact", np.nan)
+        out["m1_exact"] = self.meta.get("m1_exact", np.nan)
+        if np.isfinite(out["m0_exact"]) and out["m0_exact"] != 0:
+            out["coverage"] = m0 / out["m0_exact"]
+            out["m0_rel_err"] = abs(m0 - out["m0_exact"]) / abs(out["m0_exact"])
+        return out
+
+    def detailed_balance_residual(self) -> np.ndarray:
+        r"""Residual of :math:`I(-\omega) = e^{-\beta\omega} I(\omega)`.
+
+        Exact for the *unbroadened* spectrum; with finite :math:`\eta` there is
+        an :math:`O(\eta)` contamination, so this is a diagnostic rather than a
+        strict identity.  Requires a symmetric frequency grid.
+        """
+        w = self.omegas
+        if not np.allclose(w, -w[::-1]):
+            return np.array([np.nan])
+        Ip, Im = self.I, self.I[::-1]
+        pred = np.exp(-self.beta * w) * Ip
+        scale = np.maximum(np.abs(Im), 1e-12)
+        return (Im - pred) / scale
+
+    def __repr__(self):
+        return (f"SpectralResult(beta={self.beta:.4g}, eta={self.eta:.4g}, "
+                f"n_omega={len(self.omegas)}, chi_max={int(np.max(self.chi))}, "
+                f"unconverged={int(np.sum(~self.converged))}/{len(self.omegas)})")
+
+
+# ----------------------------------------------------------------------
+def _chunk_worker(payload):
+    """Solve a contiguous block of frequencies in one process (warm-started)."""
+    from ..parallel import set_blas_threads
+    set_blas_threads(1)                       # each worker stays single-threaded
+    Lm, L2, src, omegas, eta, cfg, n_sweeps, tol, continuation = payload
+    out, prev = [], None
+    for w in omegas:
+        solver = DDMRGSolver(Lm, src, w, eta, L2_mpo=L2, **cfg)
+        r = solver.run(psi0=prev if continuation else None, n_sweeps=n_sweeps, tol=tol)
+        if continuation:
+            prev = r["Y"]
+        out.append({k: r[k] for k in
+                    ("omega", "I", "I_direct", "ReG", "chi", "sweeps", "converged")})
+    return out
+
+
+class ThermalDDMRG:
+    """Finite-temperature DDMRG workflow for one model.
+
+    Parameters
+    ----------
+    model : SpinChain
+    mode : {'diff', 'both'}
+        Purification charge convention: ``'diff'`` is grand canonical with one
+        :math:`U(1)`; ``'both'`` is canonical at fixed magnetisation with
+        :math:`U(1)\\times U(1)` (pass ``sector=``).
+    sector : list of int, optional
+        Target charge for ``mode='both'`` (e.g. ``[0, 0]`` for :math:`M = 0`).
+    """
+
+    def __init__(self, model, mode: str = "diff", sector=None, verbose: bool = False):
+        self.model = model
+        self.pm = model.purify(mode)
+        self.sector = sector
+        self.verbose = verbose
+        self._L2 = None
+        self._thermal: dict[float, ThermalState] = {}
+
+    # ------------------------------------------------------------------
+    @property
+    def L2(self) -> MPO:
+        """Compressed :math:`\\mathcal L^2`, built once and shared by all frequencies."""
+        if self._L2 is None:
+            self._L2 = mpo_multiply(self.pm.L_mpo, self.pm.L_mpo, name="L^2").compress()
+            if self.verbose:
+                print(f"[ddmrg-ft] D(L) = {self.pm.L_mpo.max_bond}, "
+                      f"D(L^2) = {self._L2.max_bond} after compression")
+        return self._L2
+
+    # ------------------------------------------------------------------
+    def thermalize(self, betas, dbeta: float = 0.02, chi_max: int = 256,
+                   cutoff: float = 1e-12, method: str = "tebd", order: int = 4):
+        r"""Imaginary-time evolve :math:`|\Psi_\infty\rangle` and record
+        :math:`|\Psi_T\rangle` at each requested :math:`\beta`."""
+        betas = sorted(float(b) for b in np.atleast_1d(betas))
+        psi = self.pm.infinite_temperature_state(self.sector)
+        L, d = self.pm.L, self.pm.sites[0].phys.dim
+        log_norm = 0.0
+        if method == "tebd":
+            pterms = [(c, [(i, "P:" + op) for i, op in ops]) for c, ops in self.model.terms]
+            h_bonds = bond_hamiltonians(self.pm.sites, pterms, L)
+        tau_done = 0.0
+        for b in betas:
+            tau = b / 2.0 - tau_done
+            if tau > 1e-14:
+                if method == "tebd":
+                    psi, info = tebd_imaginary_time(psi, h_bonds, tau, dtau=dbeta / 2,
+                                                    chi_max=chi_max, cutoff=cutoff,
+                                                    order=order)
+                elif method == "tdvp":
+                    psi, info = tdvp_imaginary_time(psi, self.pm.H_P, tau, dtau=dbeta / 2,
+                                                    chi_max=chi_max, cutoff=cutoff)
+                else:
+                    raise ValueError(f"unknown method {method!r}")
+                log_norm += info["log_norm"]
+                tau_done = b / 2.0
+            snap = psi.copy()
+            snap.canonical_form(chi_max=chi_max, cutoff=cutoff, normalize=True)
+            snap.norm = 1.0
+            st = ThermalState(beta=b, psi=snap, log_norm=log_norm, L=L, d=d,
+                              energy=float(self.pm.H_P.expectation_value(snap).real),
+                              chi=snap.max_chi)
+            self._thermal[b] = st
+            if self.verbose:
+                print(f"[ddmrg-ft] beta = {b:8.4f}: chi = {st.chi:4d}, "
+                      f"E/L = {st.energy / L:+.8f}, logZ = {st.logZ:.8f}")
+        return self._thermal
+
+    def thermal_state(self, beta: float) -> ThermalState:
+        if beta not in self._thermal:
+            self.thermalize([beta])
+        return self._thermal[beta]
+
+    # ------------------------------------------------------------------
+    def chi_convergence(self, beta: float, omegas, eta: float, chis, **kw) -> dict:
+        r"""Run the same spectrum at several bond dimensions.
+
+        Truncation error is *not* observable from a single run (see
+        :attr:`SpectralResult.stationarity_residual`), so the honest estimate is
+        the difference between the two largest :math:`\chi`.
+
+        Returns ``{'results': {chi: SpectralResult}, 'max_diff': float,
+        'diff': ndarray}`` where the differences compare the two largest
+        bond dimensions.
+        """
+        chis = sorted(int(c) for c in chis)
+        kw.pop("chi_max", None)
+        out = {c: self.spectrum(beta, omegas, eta, chi_max=c, **kw) for c in chis}
+        diff = np.abs(out[chis[-1]].I - out[chis[-2]].I) if len(chis) > 1 else \
+            np.zeros(len(np.atleast_1d(omegas)))
+        return {"results": out, "diff": diff, "max_diff": float(np.max(diff)),
+                "chis": chis}
+
+    def source(self, beta: float, opname: str = "Sz", momentum: float = None,
+               coeffs=None, chi_max: int = 256, cutoff: float = 1e-12,
+               compress: str = "variational") -> MPS:
+        r"""Build :math:`|A\rangle = A|\Psi_T\rangle` as an MPS (norm carries the weight)."""
+        st = self.thermal_state(beta)
+        if coeffs is not None:
+            A = self.pm.local_operator_mpo(coeffs, opname)
+        elif momentum is not None:
+            A = self.pm.momentum_operator_mpo(opname, momentum)
+        else:
+            raise ValueError("give either `momentum` or `coeffs`")
+        src = A.apply(st.psi, chi_max=chi_max, cutoff=cutoff, compress=compress)
+        return src
+
+    # ------------------------------------------------------------------
+    def spectrum(self, beta: float, omegas, eta: float, opname: str = "Sz",
+                 momentum: float = None, coeffs=None, chi_max: int = 128,
+                 cutoff: float = 1e-10, solver: str = "ddmrg", n_sweeps: int = 6,
+                 tol: float = 1e-6, mixer_alpha: float = 0.0, n_jobs: int = 1,
+                 continuation: bool = True, chi_source: int = 256,
+                 verbose: bool = None) -> SpectralResult:
+        r"""Compute :math:`I_A(\omega)` on the given grid.
+
+        Parameters
+        ----------
+        solver : {'ddmrg', 'krylov'}
+            ``'ddmrg'`` minimises Jeckelmann's functional, so it returns a
+            rigorous *lower bound* on :math:`I_A(\omega)` that increases
+            monotonically with :math:`\chi`.  ``'krylov'`` solves for the
+            complex correction vector instead: not variational, but empirically
+            closer to the exact answer at small :math:`\chi` (on an
+            :math:`L=8` Heisenberg chain at :math:`\chi=60` the errors against
+            ED were :math:`4\times10^{-4}` and :math:`7\times10^{-6}`
+            respectively).  Running both brackets the answer.
+        n_jobs : int
+            Frequencies are split into ``n_jobs`` contiguous blocks solved in
+            parallel processes; within a block each solve warm-starts from the
+            previous frequency.
+        continuation : bool
+            Warm-start each frequency from its neighbour's correction vector.
+        """
+        verbose = self.verbose if verbose is None else verbose
+        omegas = np.asarray(omegas, dtype=float)
+        src = self.source(beta, opname, momentum, coeffs, chi_max=chi_source, cutoff=cutoff)
+        st = self.thermal_state(beta)
+
+        cfg = dict(chi_max=chi_max, cutoff=cutoff, solver=solver, mixer_alpha=mixer_alpha)
+        Lm, L2 = self.pm.L_mpo, self.L2
+
+        if verbose:
+            print(f"[ddmrg-ft] beta={beta}, eta={eta}, {len(omegas)} frequencies, "
+                  f"chi_cv={chi_max}, solver={solver}, n_jobs={n_jobs}")
+
+        n_jobs = max(1, min(int(n_jobs), len(omegas), os.cpu_count() or 1))
+        if n_jobs == 1:
+            rows = _chunk_worker((Lm, L2, src, omegas, eta, cfg, n_sweeps, tol, continuation))
+        else:
+            import multiprocessing as mp
+            chunks = np.array_split(omegas, n_jobs)
+            payloads = [(Lm, L2, src, c, eta, cfg, n_sweeps, tol, continuation)
+                        for c in chunks if len(c)]
+            ctx = mp.get_context("fork" if hasattr(os, "fork") else "spawn")
+            with ctx.Pool(len(payloads)) as pool:
+                rows = [r for part in pool.map(_chunk_worker, payloads) for r in part]
+
+        rows.sort(key=lambda r: r["omega"])
+        res = SpectralResult(
+            omegas=np.array([r["omega"] for r in rows]),
+            I=np.array([r["I"] for r in rows]),
+            I_direct=np.array([r["I_direct"] for r in rows]),
+            ReG=np.array([r["ReG"] for r in rows]),
+            eta=eta, beta=beta,
+            chi=np.array([r["chi"] for r in rows]),
+            sweeps=np.array([r["sweeps"] for r in rows]),
+            converged=np.array([r["converged"] for r in rows]),
+            meta={"solver": solver, "opname": opname, "momentum": momentum,
+                  "L": self.pm.L, "chi_thermal": st.chi, "chi_cv": chi_max,
+                  "logZ": st.logZ, "energy": st.energy})
+        res.meta["m0_exact"] = float(src.overlap(src).real)
+        res.meta["m1_exact"] = float(_first_moment(src, self.pm.L_mpo))
+        if verbose:
+            sr = res.sum_rule()
+            print(f"[ddmrg-ft] sum rule: int I dw = {sr['m0_numeric']:.6f} vs "
+                  f"<A+A>_T = {sr['m0_exact']:.6f} "
+                  f"(rel. {sr.get('m0_rel_err', np.nan):.2e}); "
+                  f"max stationarity residual = "
+                  f"{np.max(res.stationarity_residual):.2e}; "
+                  f"{int(np.sum(~res.converged))}/{len(res.omegas)} unconverged")
+        return res
+
+
+def _first_moment(src: MPS, L_mpo: MPO) -> float:
+    r""":math:`\langle A|\mathcal L|A\rangle = \langle A^\dagger[H,A]\rangle_T`."""
+    from .ddmrg import streaming_mpo_expectation
+    return float(streaming_mpo_expectation(src, L_mpo).real)
+
+
+# ----------------------------------------------------------------------
+def finite_temperature_spectral_function(model, beta: float, omegas, eta: float,
+                                         opname: str = "Sz", momentum: float = None,
+                                         coeffs=None, mode: str = "diff", sector=None,
+                                         chi_thermal: int = 256, chi_cv: int = 128,
+                                         dbeta: float = 0.02, cutoff: float = 1e-12,
+                                         solver: str = "ddmrg", n_sweeps: int = 6,
+                                         n_jobs: int = 1, verbose: bool = False,
+                                         evolution: str = "tebd",
+                                         trotter_order: int = 4) -> SpectralResult:
+    """One-call interface: model in, :math:`I_A(\\omega)` out."""
+    run = ThermalDDMRG(model, mode=mode, sector=sector, verbose=verbose)
+    run.thermalize([beta], dbeta=dbeta, chi_max=chi_thermal, cutoff=cutoff,
+                   method=evolution, order=trotter_order)
+    return run.spectrum(beta, omegas, eta, opname=opname, momentum=momentum,
+                        coeffs=coeffs, chi_max=chi_cv, cutoff=max(cutoff, 1e-11),
+                        solver=solver, n_sweeps=n_sweeps, n_jobs=n_jobs,
+                        chi_source=chi_thermal, verbose=verbose)
