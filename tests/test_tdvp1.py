@@ -21,13 +21,19 @@ from ddmrg_ft.models.lattice_models import TriangularJ1J2
 #:
 #: On a nearest-neighbour chain the single-site integrator reproduces the exact
 #: propagator (``test_direct_tdvp1_call_matches_exact_propagator`` passes).  On a
-#: *long-ranged* MPO it diverges: the effective bond operator comes out with
-#: matrix elements far outside the spectrum of ``H`` -- measured on a six-site
-#: triangular cluster, an effective bond energy of -4e3 against a spectrum
-#: bounded by 4 -- and the unbounded backward step ``exp(+dtau H_0/2)`` then runs
-#: the norm to 1e90 within five bonds.  Truncating the bond split (which removes
-#: the numerical null space the Taylor warm-up leaves behind) delays it but does
-#: not cure it, so the cause is not only conditioning.
+#: *long-ranged* MPO it diverges, and the cause is the zero-site environment, not
+#: the conditioning of the unbounded backward step.
+#:
+#: The decisive measurement, on a 3x2 triangular cluster at beta = 0.016:
+#: ``<psi|H|psi>/<psi|psi> = -0.0277`` (correct), while
+#: ``<C|H_0|C>/<C|C> = -0.1996`` at the first bond and ``-433`` by the third,
+#: against a triangle bound ``||H|| <= 12.4``.  With exact environments
+#: ``H_0 = P H P`` with ``P`` an isometry, so the two expectation values must
+#: agree and ``||H_0|| <= ||H||``; neither holds.  Truncating the bond split with
+#: an SVD instead of a QR (which removes the numerical null space the Taylor
+#: warm-up leaves behind) delays the blow-up but does not cure it -- consistent
+#: with the defect being in ``ZeroSiteEffH``'s environments rather than in the
+#: split.
 #:
 #: The integrator is therefore OFF by default (``one_site_after=None``), and the
 #: campaign runs entirely on the validated two-site path.  These tests stay in
