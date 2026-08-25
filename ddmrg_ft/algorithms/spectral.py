@@ -292,7 +292,7 @@ class ThermalDDMRG:
 
     def source(self, beta: float, opname: str = "Sz", momentum: float = None,
                coeffs=None, chi_max: int = 256, cutoff: float = 1e-12,
-               compress: str = "variational") -> MPS:
+               compress: str = "fit") -> MPS:
         r"""Build :math:`|A\rangle = A|\Psi_T\rangle` as an MPS (norm carries the weight)."""
         st = self.thermal_state(beta)
         if coeffs is not None:

@@ -35,6 +35,40 @@ def _axpy(a, x: SymTensor, y: SymTensor) -> SymTensor:
     return y + a * x
 
 
+class _KrylovBasis:
+    r"""A Krylov basis that grows instead of being allocated at ``n_max``.
+
+    These routines stop on a residual and typically use five to fifteen
+    vectors, but ``n_max`` is 120 for the correction vector -- allocating (and
+    zeroing) the full matrix up front costs
+    :math:`n_{\max} \times N` words on *every* local solve.  With
+    :math:`N \sim 10^5` and a couple of thousand local solves per frequency
+    that is hundreds of gigabytes of pure memory traffic, all of it for rows
+    that are never touched.  Doubling costs at most one extra copy per
+    doubling and touches only what is used.
+    """
+
+    __slots__ = ("V", "n_max", "N", "dtype")
+
+    def __init__(self, N: int, dtype, n_max: int, initial: int = 8):
+        self.N, self.n_max, self.dtype = N, n_max, dtype
+        self.V = np.empty((min(max(initial, 1), n_max), N), dtype=dtype)
+
+    def __getitem__(self, k):
+        return self.V[k]
+
+    def set(self, j: int, row) -> None:
+        if j >= self.V.shape[0]:
+            new = min(self.n_max, max(j + 1, 2 * self.V.shape[0]))
+            V = np.empty((new, self.N), dtype=self.dtype)
+            V[:self.V.shape[0]] = self.V
+            self.V = V
+        self.V[j] = row
+
+    def head(self, n: int):
+        return self.V[:n]
+
+
 def lanczos_ground_state(matvec, v0: SymTensor, n_max: int = 40, tol: float = 1e-13,
                          reortho: bool = True, min_iter: int = 2,
                          space: FlatSpace = None):
@@ -100,8 +134,8 @@ def lanczos_expm(matvec, v0: SymTensor, dt: complex, n_max: int = 30,
     sp = FlatSpace.of(v0) if space is None else space
     N = sp.size
     n_max = max(1, min(n_max, N))
-    V = np.zeros((n_max, N), dtype=np.result_type(v0.dtype, np.float64))
-    V[0] = sp.to_flat(v0) / nrm
+    V = _KrylovBasis(N, np.result_type(v0.dtype, np.float64), n_max)
+    V.set(0, sp.to_flat(v0) / nrm)
 
     alphas: list[float] = []
     betas: list[float] = []
@@ -115,7 +149,8 @@ def lanczos_expm(matvec, v0: SymTensor, dt: complex, n_max: int = 30,
         if j > 0:
             w -= betas[-1] * V[j - 1]
         if reortho:
-            w -= V[:j + 1].T @ (V[:j + 1].conj() @ w)
+            Vh = V.head(j + 1)
+            w -= Vh.T @ (Vh.conj() @ w)
         b = float(np.linalg.norm(w))
         T = np.diag(alphas) + np.diag(betas, 1) + np.diag(betas, -1)
         ev, evec = np.linalg.eigh(T)
@@ -125,10 +160,10 @@ def lanczos_expm(matvec, v0: SymTensor, dt: complex, n_max: int = 30,
         if (n_used > 1 and abs(coeff[-1]) < tol) or b < 1e-13 or j == n_max - 1:
             break
         betas.append(b)
-        V[j + 1] = w / b
+        V.set(j + 1, w / b)
     # for imaginary time `dt` is real, so `coeff` stays real and the state is
     # never silently promoted to complex (which would double the cost)
-    return sp.from_flat((nrm * coeff[:n_used]) @ V[:n_used])
+    return sp.from_flat((nrm * coeff[:n_used]) @ V.head(n_used))
 
 
 def lanczos_correction_vector(matvec, b: SymTensor, omega: float, eta: float,
@@ -237,8 +272,8 @@ def lanczos_correction_vector_flat(matvec, b: SymTensor, omega: float, eta: floa
     sp = FlatSpace.of(b) if space is None else space
     N = sp.size
     n_max = max(1, min(n_max, N))
-    V = np.zeros((n_max, N), dtype=np.result_type(b.dtype, np.float64))
-    V[0] = sp.to_flat(b) / nrm
+    V = _KrylovBasis(N, np.result_type(b.dtype, np.float64), n_max)
+    V.set(0, sp.to_flat(b) / nrm)
     alphas: list[float] = []
     betas: list[float] = []
     z = np.zeros(1, dtype=complex)
@@ -251,7 +286,8 @@ def lanczos_correction_vector_flat(matvec, b: SymTensor, omega: float, eta: floa
         if j > 0:
             w -= betas[-1] * V[j - 1]
         if reortho:
-            w -= V[:j + 1].T @ (V[:j + 1].conj() @ w)
+            Vh = V.head(j + 1)
+            w -= Vh.T @ (Vh.conj() @ w)
         bb = float(np.linalg.norm(w))
         n = j + 1
         n_used = n
@@ -263,6 +299,6 @@ def lanczos_correction_vector_flat(matvec, b: SymTensor, omega: float, eta: floa
         if resid < tol or bb < 1e-13 or j == n_max - 1:
             break
         betas.append(bb)
-        V[j + 1] = w / bb
-    c = sp.from_flat((z @ V[:n_used]).astype(complex))
+        V.set(j + 1, w / bb)
+    c = sp.from_flat((z @ V.head(n_used)).astype(complex))
     return c, LanczosResult(n_iter=n_used, residual=resid)

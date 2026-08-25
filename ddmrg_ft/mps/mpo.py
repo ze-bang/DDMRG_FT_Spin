@@ -26,7 +26,7 @@ from ..linalg.charges import QTYPE, LegCharge, LegPipe, make_pipe
 from ..linalg.symtensor import SymTensor, qr, svd, tensordot, concat_legs
 from .mps import MPS
 
-__all__ = ["MPO", "MPOGraph", "MPOEnvironment", "identity_mpo", "TwoSiteEffH", "OneSiteEffH", "OverlapEnvironment", "variational_compress",
+__all__ = ["MPO", "MPOGraph", "MPOEnvironment", "identity_mpo", "TwoSiteEffH", "OneSiteEffH", "OverlapEnvironment", "variational_compress", "variational_apply", "zipup_apply",
            "split_two_site", "mpo_add", "mpo_multiply"]
 
 
@@ -148,13 +148,37 @@ class MPO:
         return M.transpose(perm).reshape(int(np.prod(d)), int(np.prod(d)))
 
     def apply(self, psi: MPS, chi_max=None, cutoff: float = 1e-12,
-              compress: str = "svd", n_sweeps: int = 2) -> MPS:
-        """Return ``W|psi>`` as an MPS, truncated to ``chi_max``.
+              compress: str = "fit", n_sweeps: int = 2) -> MPS:
+        r"""Return ``W|psi>`` as an MPS, truncated to ``chi_max``.
 
-        ``compress='svd'`` does one exact contraction followed by an SVD sweep;
-        ``compress='variational'`` refines with two-site sweeps, which is more
-        accurate at a given bond dimension.
+        ``compress``
+            ``'fit'`` (default)
+                zip-up for the initial guess, then ``n_sweeps`` two-site
+                variational sweeps against :math:`W|\psi\rangle` *implicitly*
+                -- the :math:`\chi D` bond is never formed.  Cost
+                :math:`O(L\chi^3 D)` per sweep.
+            ``'zipup'``
+                the zip-up sweep alone: one pass, no refinement.
+            ``'variational'``
+                form :math:`W|\psi\rangle` exactly, then fit.  Same answer as
+                ``'fit'`` up to the sweep tolerance but costs
+                :math:`O(L(\chi D)^3)` to build the target.
+            ``'svd'``
+                exact contraction followed by one SVD sweep.  Kept because it
+                is the reference the tests compare against; it is the
+                :math:`O(L(\chi D)^3)` route that made 2D unaffordable.
+
+        The default changed from ``'svd'`` to ``'fit'``: on a 2D lattice
+        :math:`D` is 50-200, so the exact bond :math:`\chi D` is tens of
+        thousands and a single ``canonical_form`` on it dominates everything
+        else in the run.
         """
+        if compress in ("fit", "zipup"):
+            guess = zipup_apply(self, psi, chi_max=chi_max, cutoff=cutoff)
+            if compress == "zipup" or n_sweeps <= 0:
+                return guess
+            return variational_apply(self, psi, guess, n_sweeps=n_sweeps,
+                                     chi_max=chi_max, cutoff=cutoff)
         exact = self._apply_exact(psi)
         big = exact.copy()
         big.canonical_form(chi_max=chi_max, cutoff=cutoff, normalize=False)
@@ -583,6 +607,112 @@ def split_two_site(psi: MPS, i: int, theta: SymTensor, direction: str = "right",
     psi.set_T(i, A)
     psi.set_T(i + 1, B)
     return err
+
+
+def _drop_pipes(t: SymTensor) -> SymTensor:
+    """Replace any :class:`LegPipe` legs by the equivalent plain ``LegCharge``."""
+    t.legs = [l.as_leg_charge() if isinstance(l, LegPipe) else l for l in t.legs]
+    return t
+
+
+def zipup_apply(W: "MPO", psi: MPS, chi_max=None, cutoff: float = 1e-12,
+                factor: float = 0.1) -> MPS:
+    r"""``W|psi>`` by a single left-to-right zip-up sweep (Stoudenmire & White).
+
+    The exact product has bond dimension :math:`\chi D`; the zip-up truncates
+    *while* contracting, so the largest object ever formed is
+    :math:`(\chi d)\times(D\chi)` rather than :math:`\chi D\times\chi D`.  Cost
+    is :math:`O(L\chi^3 D d)` against :math:`O(L(\chi D)^3)` for
+    contract-then-SVD -- a factor :math:`D^2` in the regime that matters here
+    (a 2D lattice on an MPS path has :math:`D\sim 10^2`).
+
+    The sweep truncates against a *non-canonical* right half, so the discarded
+    weight is not variationally optimal.  ``factor`` tightens the cutoff used
+    during the sweep relative to the requested one to compensate; the result is
+    meant to be handed to :func:`variational_apply`, which fixes it properly.
+    """
+    L = W.L
+    if psi.center != 0:
+        psi = psi.copy()
+        psi.canonical_form(normalize=False)
+    tight = cutoff * factor if cutoff else 0.0
+
+    tensors = [None] * L
+    # site 0: both left legs are trivial, so fusing them is free
+    t = tensordot(W.get_W(0), psi.get_T(0), (["p*"], ["p"]))
+    t = t.transpose(["wL", "vL", "p", "wR", "vR"])
+    pL = make_pipe([t.get_leg("wL"), t.get_leg("vL")], qconj=+1)
+    C = _drop_pipes(t.combine_legs([["wL", "vL"]], pipes=[pL]))
+    C.iset_leg_labels(["vL", "p", "wR", "vR"])
+
+    for i in range(L - 1):
+        m = C.combine_legs([["vL", "p"], ["wR", "vR"]])
+        U, S, V, err, rn = svd(m, chi_max=chi_max, cutoff=tight,
+                               inner_labels=("vR", "vL"))
+        tensors[i] = U.split_legs([0]).iset_leg_labels(["vL", "p", "vR"])
+        V = V.copy()
+        V.iscale_axis(S, 0)
+        C = _drop_pipes(V.split_legs([1])).iset_leg_labels(["vL", "wR", "vR"])
+        C = tensordot(C, psi.get_T(i + 1), (["vR"], ["vL"]))          # vL,wR,p,vR
+        C = tensordot(W.get_W(i + 1), C, (["wL", "p*"], ["wR", "p"]))  # p,wR,vL,vR
+        C = C.transpose(["vL", "p", "wR", "vR"])
+
+    # last site: the trailing wR and vR are both trivial, fuse them into vR
+    pR = make_pipe([C.get_leg("wR"), C.get_leg("vR")], qconj=-1)
+    last = _drop_pipes(C.combine_legs([["wR", "vR"]], pipes=[pR]))
+    tensors[L - 1] = last.iset_leg_labels(["vL", "p", "vR"])
+
+    return MPS(psi.sites, tensors, center=L - 1, norm=psi.norm)
+
+
+def _project_two_site_mpo(env: MPOEnvironment, i: int) -> SymTensor:
+    r"""``<env| W_i W_{i+1} |ket_i ket_{i+1}>`` -- the optimal two-site block of
+    the fit ``|phi> ~= W|psi>``, contracted without ever forming ``W|psi>``."""
+    x = tensordot(env.get_LP(i), env.ket.get_T(i), (["vR"], ["vL"]))     # vR*,wR,p,vR
+    x = tensordot(env.H.get_W(i), x, (["wL", "p*"], ["wR", "p"]))        # p,wR,vR*,vR
+    x = x.replace_label("p", "p0")
+    x = tensordot(x, env.ket.get_T(i + 1), (["vR"], ["vL"]))             # p0,wR,vR*,p,vR
+    x = tensordot(env.H.get_W(i + 1), x, (["wL", "p*"], ["wR", "p"]))    # p,wR,p0,vR*,vR
+    x = x.replace_label("p", "p1")
+    x = tensordot(x, env.get_RP(i + 2), (["wR", "vR"], ["wL", "vL"]))    # p1,p0,vR*,vL*
+    return x.transpose(["vR*", "p0", "p1", "vL*"]).iset_leg_labels(
+        ["vL", "p0", "p1", "vR"])
+
+
+def variational_apply(W: "MPO", psi: MPS, guess: MPS, n_sweeps: int = 2,
+                      chi_max=None, cutoff: float = 1e-14, tol: float = 1e-12) -> MPS:
+    r"""Fit ``phi`` to ``W|psi>`` by two-site sweeps, implicitly.
+
+    Minimising :math:`\||\phi\rangle - W|\psi\rangle\|^2` over a
+    :math:`\chi`-bounded manifold is the variationally optimal compression, and
+    with :math:`\phi` in mixed canonical form the optimum of each two-site
+    block is just the projection :func:`_project_two_site_mpo`.  Nothing here
+    ever builds the :math:`\chi D` bond, so this is the cheap *and* accurate
+    route -- unlike :func:`variational_compress`, which needs the exact target
+    as an MPS.
+    """
+    phi = guess.copy()
+    phi.canonical_form(chi_max=chi_max, cutoff=cutoff, normalize=False)
+    env = MPOEnvironment(phi, W, psi)
+    L = phi.L
+    prev = None
+    for _ in range(max(1, n_sweeps)):
+        for i in range(L - 1):
+            theta = _project_two_site_mpo(env, i)
+            split_two_site(phi, i, theta, "right", chi_max, cutoff)
+            env.del_LP(i + 1)
+            env.del_RP(i + 1)
+        for i in range(L - 2, -1, -1):
+            theta = _project_two_site_mpo(env, i)
+            split_two_site(phi, i, theta, "left", chi_max, cutoff)
+            env.del_LP(i + 1)
+            env.del_RP(i + 1)
+        cur = abs(env.full_contraction(0))
+        if prev is not None and abs(cur - prev) < tol * max(abs(cur), 1e-30):
+            break
+        prev = cur
+    phi.norm = psi.norm
+    return phi
 
 
 def variational_compress(target: MPS, guess: MPS, n_sweeps: int = 2, chi_max=None,

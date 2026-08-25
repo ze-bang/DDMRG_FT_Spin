@@ -223,9 +223,28 @@ method:
 
 *Larger clusters are not converged.* The $4\times3$ cylinder at $\chi=128$
 reaches $2.75\%$ of peak: that residual is $\chi$ truncation — a 12-site
-purified state saturates $\chi=200$ against an exact bond dimension of 4096 —
-and closing it needs a cheaper `MPO.apply` (zip-up at $O(L\chi^3D^2)$ instead
-of exact-then-SVD at $O(L(\chi D)^3)$).
+purified state saturates $\chi=200$ against an exact bond dimension of 4096.
+
+**`MPO.apply` no longer forms the $\chi D$ bond.** It used to contract exactly
+and then run a full `canonical_form` on a bond of size $\chi D$, which is
+$O(L(\chi D)^3)$ — affordable for a chain where $D = 5$, not for a 2D lattice
+where $D$ is 40–200. The default is now `compress='fit'`: a **zip-up** sweep
+for the initial guess (truncating *while* contracting, so the largest object is
+$(\chi d)\times(D\chi)$), then two-site variational sweeps that fit the answer
+to $W|\psi\rangle$ **implicitly**, through `MPOEnvironment(phi, W, psi)`. The
+$\chi D$ bond is never built. Measured on a $4\times4$ triangular torus,
+$D(H_P) = 44$:
+
+| $\chi$ | `zipup` | `fit` (2 sweeps) | `svd` (old default) | `variational` (old) |
+|---|---|---|---|---|
+| 64  | 0.37 s | 2.7 s  | 4.1 s  | 6.0 s  |
+| 128 | 0.41 s | 4.5 s  | 8.4 s  | 13.4 s |
+| 256 | 1.27 s | 11.9 s | 30.1 s | 52.5 s |
+
+At $\chi = 256$ all four agree on $\||W\psi\rangle\|$ to $10^{-6}$, and `fit`
+is closer to the untruncated answer than `svd` at the same $\chi$ (it is the
+variationally optimal compression, which a single SVD pass is not).
+`compress='svd'` is kept because it is what the tests compare against.
 
 ## Quantum Fisher information
 
@@ -263,6 +282,79 @@ spectrum of a 10-site Heisenberg chain against the exact QFI:
 
 `QFIResult.tail_fraction` reports how much weight sits at the top of the grid:
 extrapolating $\eta$ does nothing for a window that is too narrow.
+
+### What to compare it against
+
+At $T \to 0$ the kernel $4\tanh(\beta\omega/2)(1-e^{-\beta\omega})$ tends to 4
+on the whole support of $S(\omega>0)$, so
+
+$$f_Q(\mathbf q)\;\longrightarrow\;4\,S(\mathbf q),$$
+
+the *equal-time* structure factor. That makes the ratio $f_Q/4S$ a direct
+readout of how ground-state-like a thermal state is for a given observable —
+and the two sides are computed by completely different routes, so the
+comparison is a check as well as a result.
+`ddmrg_ft.observables.correlations` provides the right-hand side without any
+frequency grid at all:
+
+```python
+from ddmrg_ft.observables.correlations import (
+    two_point_correlations, structure_factor_on_grid)
+
+C = two_point_correlations(psi, "P:Sz")           # one sweep, all (i, j)
+Sq = structure_factor_on_grid(C.real, lattice.positions, qs)   # whole zone
+```
+
+One transfer sweep per starting site gives the entire Brillouin zone, and
+$\sum_i C_{ii} = N/4$ is an exact sum rule to check it against. Verified on a
+$4\times3$ triangular cylinder at $\beta = 0.5$: $7.8\times10^{-8}$ relative
+against $\langle A_q^\dagger A_q\rangle_T$ from exact diagonalisation.
+
+## Long runs: checkpoint and resume
+
+A temperature sweep is one long chain of imaginary-time steps whose end is not
+known in advance, run on a machine that will stop it half way.
+`ddmrg_ft.algorithms.ladder.ThermalLadder` makes that chain explicit and
+resumable:
+
+```python
+from ddmrg_ft.algorithms.ladder import ThermalLadder
+
+lad = ThermalLadder(model, chi_max=320, dbeta=0.02, dbeta_max=0.2, growth=1.05)
+lad.advance_to(8.0, deadline=t_end, on_step=lambda l: l.save("resume.npz"))
+...
+lad = ThermalLadder.load("resume.npz", model, chi_max=512)   # continue, bigger chi
+```
+
+`ddmrg_ft.io` writes plain arrays (no pickle) through a temporary file plus
+`os.replace`, so a job killed mid-write leaves the previous checkpoint intact.
+The checkpoint carries the step counter, the accumulated $\log\lVert\cdot\rVert$
+and a *warm-up already done* flag, which is what makes a resumed chain
+**identical** to an uninterrupted one — `tests/test_ladder_io.py` pins that to
+$10^{-11}$.
+
+Two things the one-shot `thermalize` cannot express, and which measurably
+matter:
+
+* **The warm-up happens once**, at $\tau = 0$. Its Taylor steps exist only to
+  open bond directions from a product state; re-running them at every rung is
+  both wasted work and extra error.
+* **The step size may grow.** The local error of a two-site TDVP step is set by
+  $\delta\tau$ times the spread of the *remaining* thermal weight, and that
+  spread collapses as $\beta$ grows. `growth` ramps $\delta\tau$ geometrically
+  to `dbeta_max`, and the step is always clipped to land exactly on a requested
+  $\beta$.
+
+**The warm-up step is capped twice, and both caps came from measurements.**
+Against ED on a $4\times3$ cylinder, leaving the warm-up pinned to
+$\delta\tau/5$ and moving $\delta\beta$ from 0.02 to 0.10 multiplied the error
+in $\langle H\rangle_T$ at $\beta=0.5$ by **26** — where a second-order
+step-size effect gives 3.4, and the warm-up step growing five-fold gives
+exactly 25. The warm-up is a fixed number of steps, so a smaller step there
+costs nothing. It is also capped by $\lVert H\rVert$: the series is order 4, so
+its error goes as $(\delta\tau\lVert H\rVert)^5/120$, and $\lVert H\rVert$ grows
+with the cluster — on a $12\times6$ cylinder the bound is $\approx 170$, enough
+that a fixed $2\times10^{-3}$ step would put that term back at $10^{-4}$.
 
 ## Method summary
 
@@ -339,7 +431,10 @@ ddmrg_ft/
              dmrg.py         ground-state DMRG (T = 0 reference)
              ddmrg.py        the finite-temperature correction-vector engine
              spectral.py     end-to-end driver
+             ladder.py       resumable imaginary-time chain (checkpoints)
   observables/fisher.py     quantum Fisher information from a spectrum
+             correlations.py equal-time <S_i S_j> and S(q) over the whole zone
+  io.py                     atomic, pickle-free checkpoints of an MPS
   benchmark/ ed_reference.py exact Lehmann + bridge to the `qed` package
              ed_sectors.py   Sz-resolved ED — reaches 16 sites
 tests/         pytest suite (tensor algebra, purification, solvers, vs ED)
