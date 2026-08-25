@@ -143,8 +143,14 @@ def qfi_from_spectrum(omegas, S, beta, *, eta: float = 0.0,
     order = np.argsort(w)
     w, s = w[order], s[order]
 
-    pos = w > 0.0
-    if not np.any(pos):
+    # ``>=``, not ``>``: the kernel vanishes identically at omega = 0
+    # (it goes as 2(beta*omega)^2), so keeping the origin cannot change the
+    # integrand there -- but it lets the trapezoid cover [0, w_1] instead of
+    # starting at the first sampled point.  A grid that begins one spacing in
+    # otherwise drops that slice silently, which at large broadening is a
+    # noticeable piece of the quasi-elastic peak.
+    pos = w >= 0.0
+    if not np.any(w > 0.0):
         raise ValueError("QFI needs positive frequencies; grid has none")
     wp, sp = w[pos], s[pos]
 
