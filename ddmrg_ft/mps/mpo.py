@@ -208,9 +208,22 @@ class MPOGraph:
         for b in range(1, self.L + 1):
             self.states[b][self.IDR] = zero
         self.edges = [defaultdict(list) for _ in range(self.L)]
+        # Continuation edges leaving a *shared* state must be registered once,
+        # not once per term: two terms that merge onto the same state have --
+        # by construction of the key -- identical futures, so re-adding their
+        # common edges would double-count the operators downstream.
+        self._continuations: set = set()
         for i in range(self.L):
             self.edges[i][(self.IDL, self.IDL)].append(("Id", 1.0))
             self.edges[i][(self.IDR, self.IDR)].append(("Id", 1.0))
+
+    def _add_continuation(self, site: int, kL, kR, opname: str) -> None:
+        """Add an amplitude-one edge out of a non-initial state, at most once."""
+        tag = (site, kL, kR, opname)
+        if tag in self._continuations:
+            return
+        self._continuations.add(tag)
+        self.edges[site][(kL, kR)].append((opname, 1.0))
 
     # ------------------------------------------------------------------
     def _op_charge(self, i: int, name: str):
@@ -262,17 +275,17 @@ class MPOGraph:
                 self._register(x, kx, charge)
                 self._register(x + 1, kx1, charge)
                 fill = self.jw if self.jw is not None else "Id"
-                self.edges[x][(kx, kx1)].append((fill, 1.0))
+                self._add_continuation(x, kx, kx1, fill)
             key_in = self._key(jm, ops[m:], charge)
             self._register(jm, key_in, charge)
             charge = self.chinfo.make_valid(charge + self._op_charge(jm, namem))
             if m == len(ops) - 1:
                 self._set_total_charge(charge)
-                self.edges[jm][(key_in, self.IDR)].append((namem, 1.0))
+                self._add_continuation(jm, key_in, self.IDR, namem)
             else:
                 key_out = self._key(jm + 1, ops[m + 1:], charge)
                 self._register(jm + 1, key_out, charge)
-                self.edges[jm][(key_in, key_out)].append((namem, 1.0))
+                self._add_continuation(jm, key_in, key_out, namem)
             prev = jm
 
     def _register(self, bond: int, key, charge) -> None:

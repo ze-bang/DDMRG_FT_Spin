@@ -36,86 +36,99 @@ def _axpy(a, x: SymTensor, y: SymTensor) -> SymTensor:
 
 
 def lanczos_ground_state(matvec, v0: SymTensor, n_max: int = 40, tol: float = 1e-13,
-                         reortho: bool = True, min_iter: int = 2):
-    """Lowest eigenpair of a Hermitian operator by Lanczos with full reorthogonalisation."""
-    beta = v0.norm()
-    if beta < 1e-300:
+                         reortho: bool = True, min_iter: int = 2,
+                         space: FlatSpace = None):
+    """Lowest eigenpair of a Hermitian operator, by Lanczos on flat vectors.
+
+    Like the other kernels here the Krylov arithmetic runs on a dense
+    :class:`FlatSpace` view, so reorthogonalisation is one GEMV pair rather than
+    a Python loop over blocks.
+    """
+    nrm = v0.norm()
+    if nrm < 1e-300:
         raise ValueError("lanczos: zero start vector")
-    v = v0 / beta
-    V = [v]
+    sp = FlatSpace.of(v0) if space is None else space
+    N = sp.size
+    n_max = max(1, min(n_max, N))
+    V = np.zeros((n_max, N), dtype=np.result_type(v0.dtype, np.float64))
+    V[0] = sp.to_flat(v0) / nrm
+
     alphas: list[float] = []
     betas: list[float] = []
-    E_prev = np.inf
-    theta = None
+    E_prev, theta, n_used = np.inf, np.array([1.0]), 1
+    E = np.inf
     for j in range(n_max):
-        w = matvec(V[-1])
-        a = float(np.real(inner(V[-1], w)))
+        w = sp.to_flat(matvec(sp.from_flat(V[j])))
+        a = float(np.real(np.vdot(V[j], w)))
         alphas.append(a)
-        w = w - a * V[-1]
+        w -= a * V[j]
         if j > 0:
-            w = w - betas[-1] * V[-2]
+            w -= betas[-1] * V[j - 1]
         if reortho:
-            for u in V:
-                w = w - complex(inner(u, w)) * u
-        b = w.norm()
+            w -= V[:j + 1].T @ (V[:j + 1].conj() @ w)
+        b = float(np.linalg.norm(w))
         T = np.diag(alphas) + np.diag(betas, 1) + np.diag(betas, -1)
         evals, evecs = np.linalg.eigh(T)
         E = float(evals[0])
         theta = evecs[:, 0]
-        if (j + 1 >= min_iter and (abs(E - E_prev) < tol * max(abs(E), 1.0)
-                                   or b < 1e-12 or j == n_max - 1)):
+        n_used = j + 1
+        if (n_used >= min_iter and (abs(E - E_prev) < tol * max(abs(E), 1.0)
+                                    or b < 1e-12 or j == n_max - 1)):
             break
         E_prev = E
         betas.append(b)
-        V.append(w / b)
-    psi = theta[0] * V[0]
-    for c, u in zip(theta[1:], V[1:]):
-        psi = psi + c * u
+        V[j + 1] = w / b
+    psi = sp.from_flat(theta @ V[:n_used])
     psi = psi * (1.0 / max(psi.norm(), 1e-300))
-    return E, psi, LanczosResult(n_iter=len(alphas), converged=abs(E - E_prev))
+    return E, psi, LanczosResult(n_iter=n_used, converged=abs(E - E_prev))
 
 
-def lanczos_expm(matvec, v0: SymTensor, dt: complex, n_max: int = 30, tol: float = 1e-12,
-                 reortho: bool = True):
-    r"""``exp(dt * A) |v0>`` by Lanczos, for Hermitian ``A``.
+def lanczos_expm(matvec, v0: SymTensor, dt: complex, n_max: int = 30,
+                 tol: float = 1e-12, reortho: bool = True,
+                 space: FlatSpace = None):
+    r"""``exp(dt * A) |v0>`` by Lanczos, for Hermitian ``A``, on flat vectors.
 
     ``dt`` is real and negative for imaginary-time evolution
-    (:math:`e^{-\tau H}`), or purely imaginary for real time.
+    (:math:`e^{-\tau H}`), or purely imaginary for real time.  This is the inner
+    loop of TDVP, so it carries the same flat-vector treatment as the other
+    kernels -- which matters most for two-dimensional models, where TDVP is the
+    only available way to cool.
     """
     nrm = v0.norm()
     if nrm < 1e-300:
         return v0.copy()
-    V = [v0 / nrm]
+    sp = FlatSpace.of(v0) if space is None else space
+    N = sp.size
+    n_max = max(1, min(n_max, N))
+    V = np.zeros((n_max, N), dtype=np.result_type(v0.dtype, np.float64))
+    V[0] = sp.to_flat(v0) / nrm
+
     alphas: list[float] = []
     betas: list[float] = []
-    coeff_prev = None
+    coeff = np.array([1.0 + 0.0j])
+    n_used = 1
     for j in range(n_max):
-        w = matvec(V[-1])
-        a = float(np.real(inner(V[-1], w)))
+        w = sp.to_flat(matvec(sp.from_flat(V[j])))
+        a = float(np.real(np.vdot(V[j], w)))
         alphas.append(a)
-        w = w - a * V[-1]
+        w -= a * V[j]
         if j > 0:
-            w = w - betas[-1] * V[-2]
+            w -= betas[-1] * V[j - 1]
         if reortho:
-            for u in V:
-                w = w - complex(inner(u, w)) * u
-        b = w.norm()
+            w -= V[:j + 1].T @ (V[:j + 1].conj() @ w)
+        b = float(np.linalg.norm(w))
         T = np.diag(alphas) + np.diag(betas, 1) + np.diag(betas, -1)
         ev, evec = np.linalg.eigh(T)
         coeff = evec @ (np.exp(dt * ev) * evec[0, :].conj())
-        if coeff_prev is not None:
-            err = abs(coeff[-1]) if len(coeff) > 1 else 1.0
-            if err < tol or b < 1e-13:
-                break
-        if b < 1e-13 or j == n_max - 1:
+        n_used = j + 1
+        # the last Krylov coefficient bounds the truncation of the exponential
+        if (n_used > 1 and abs(coeff[-1]) < tol) or b < 1e-13 or j == n_max - 1:
             break
-        coeff_prev = coeff
         betas.append(b)
-        V.append(w / b)
-    out = (nrm * coeff[0]) * V[0]
-    for c, u in zip(coeff[1:], V[1:]):
-        out = out + (nrm * c) * u
-    return out
+        V[j + 1] = w / b
+    # for imaginary time `dt` is real, so `coeff` stays real and the state is
+    # never silently promoted to complex (which would double the cost)
+    return sp.from_flat((nrm * coeff[:n_used]) @ V[:n_used])
 
 
 def lanczos_correction_vector(matvec, b: SymTensor, omega: float, eta: float,

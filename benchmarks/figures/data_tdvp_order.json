@@ -1,0 +1,155 @@
+{
+ "note": "assembled from benchmark_tdvp_order.py; the beta=1 warm-up case was cut short, so the triangular panel shows beta=0.5 only",
+ "local": {
+  "dts": [
+   0.2,
+   0.1,
+   0.05,
+   0.025
+  ],
+  "nearest-neighbour": [
+   3.46e-05,
+   4.14e-06,
+   5.03e-07,
+   6.2e-08
+  ],
+  "long-range (J2=0.5)": [
+   0.0161,
+   0.00805,
+   0.00401,
+   0.002
+  ],
+  "long-range, warm start": [
+   7.91e-15,
+   1.07e-14,
+   6.39e-15,
+   1.08e-14
+  ]
+ },
+ "chain": {
+  "L": 8,
+  "beta": 1.0,
+  "J2": 0.5,
+  "ed_energy": -1.346634511473,
+  "warmup0": [
+   {
+    "dbeta": 0.08,
+    "dev": 0.00283,
+    "chi": 80
+   },
+   {
+    "dbeta": 0.04,
+    "dev": 0.001389,
+    "chi": 70
+   },
+   {
+    "dbeta": 0.02,
+    "dev": 0.0006603,
+    "chi": 61
+   }
+  ],
+  "warmup4": [
+   {
+    "dbeta": 0.08,
+    "dev": 1.994e-05,
+    "chi": 87
+   },
+   {
+    "dbeta": 0.04,
+    "dev": 8.347e-06,
+    "chi": 72
+   },
+   {
+    "dbeta": 0.02,
+    "dev": 7.042e-06,
+    "chi": 62
+   }
+  ]
+ },
+ "clusters": [
+  {
+   "Lx": 3,
+   "Ly": 3,
+   "bc": "periodic",
+   "N": 9,
+   "D_H": 26,
+   "D_L": 52,
+   "D_L2": 2704,
+   "nnn_coord": [
+    2
+   ]
+  },
+  {
+   "Lx": 3,
+   "Ly": 4,
+   "bc": "periodic",
+   "N": 12,
+   "D_H": 32,
+   "D_L": 64,
+   "D_L2": 4096,
+   "nnn_coord": [
+    4
+   ]
+  },
+  {
+   "Lx": 4,
+   "Ly": 3,
+   "bc": "cylinder",
+   "N": 12,
+   "D_H": 20,
+   "D_L": 40,
+   "D_L2": 1600,
+   "nnn_coord": [
+    2,
+    3
+   ]
+  },
+  {
+   "Lx": 4,
+   "Ly": 4,
+   "bc": "cylinder",
+   "N": 16,
+   "D_H": 26,
+   "D_L": 52,
+   "D_L2": 2704,
+   "nnn_coord": [
+    3,
+    5
+   ]
+  },
+  {
+   "Lx": 4,
+   "Ly": 4,
+   "bc": "periodic",
+   "N": 16,
+   "D_H": 44,
+   "D_L": 88,
+   "D_L2": 7744,
+   "nnn_coord": [
+    6
+   ]
+  }
+ ],
+ "triangular": {
+  "Lx": 4,
+  "Ly": 3,
+  "bc": "cylinder",
+  "J2": 0.125,
+  "rows": [
+   {
+    "beta": 0.5,
+    "warmup": 0,
+    "dev": 0.1015,
+    "ed_energy": -2.23690278,
+    "chi": 200
+   },
+   {
+    "beta": 0.5,
+    "warmup": 4,
+    "dev": 0.001058,
+    "ed_energy": -2.23690278,
+    "chi": 200
+   }
+  ]
+ }
+}

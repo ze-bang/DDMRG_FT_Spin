@@ -26,7 +26,7 @@ from .charges import QTYPE, LegCharge, LegPipe, make_pipe
 
 __all__ = ["SymTensor", "tensordot", "svd", "qr", "eigh", "outer", "inner", "norm", "zeros",
            "diag", "eye_like", "add_trivial_leg", "squeeze_leg", "concat_legs",
-           "FlatSpace"]
+           "FlatSpace", "clear_plan_caches", "plan_cache_stats"]
 
 
 class SymTensor:
@@ -851,6 +851,25 @@ class _SplitPlan:
 _COMBINE_CACHE: dict = {}
 _SPLIT_CACHE: dict = {}
 _PLAN_CACHE_MAX = 2048
+# The flat scatter/gather maps are the size of the tensor, so the cache has to be
+# bounded by *memory*, not entry count.  DMRG at fixed chi reuses a handful of
+# plans, but TDVP changes the bond dimensions every step and would otherwise
+# accumulate one index map per shape it ever sees.
+_PLAN_CACHE_BYTES_MAX = 512 * 1024 * 1024
+_plan_cache_bytes = 0
+
+
+def _plan_cache_admit(nbytes: int) -> None:
+    """Account for a new plan, flushing the caches if the budget is exceeded."""
+    global _plan_cache_bytes
+    if _plan_cache_bytes + nbytes > _PLAN_CACHE_BYTES_MAX:
+        clear_plan_caches()
+    _plan_cache_bytes += nbytes
+
+
+def plan_cache_stats() -> dict:
+    return {"combine": len(_COMBINE_CACHE), "split": len(_SPLIT_CACHE),
+            "bytes": _plan_cache_bytes}
 
 
 def _combine_plan(leg_keys, groups, pipe_keys, qdata, legs, pipes,
@@ -937,6 +956,7 @@ def _combine_plan(leg_keys, groups, pipe_keys, qdata, legs, pipes,
     plan.out_shapes = out_shapes
     plan._label_src = label_src
     _build_flat_scatter(plan, legs, qdata, plan.perm)
+    _plan_cache_admit(plan.flat_idx.nbytes if plan.flat_idx is not None else 0)
     _COMBINE_CACHE[key] = plan
     return plan
 
@@ -1002,17 +1022,20 @@ def _split_plan(leg_keys, axes, qdata, legs) -> _SplitPlan:
     plan.out_keys = out_keys
     plan._label_src = label_src
     _build_flat_gather(plan, legs, qdata)
+    _plan_cache_admit(plan.flat_idx.nbytes if plan.flat_idx is not None else 0)
     _SPLIT_CACHE[key] = plan
     return plan
 
 
 def clear_plan_caches() -> None:
     """Drop the memoised combine/split plans (call if memory is tight)."""
+    global _plan_cache_bytes
     _COMBINE_CACHE.clear()
     _SPLIT_CACHE.clear()
+    _plan_cache_bytes = 0
 
 
-_FLAT_PLAN_MAX_ELEMENTS = 40_000_000
+_FLAT_PLAN_MAX_ELEMENTS = 8_000_000
 
 
 def _layout(shapes):

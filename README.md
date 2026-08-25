@@ -162,6 +162,49 @@ exact-diagonalisation package for a second, independently implemented opinion
 finite-temperature dynamical lane behind the directory/CLI form; the bridge
 raises an explicit message in that case rather than returning something wrong.
 
+## Two dimensions
+
+`TriangularJ1J2` and `SquareJ1J2` put a 2D lattice on the MPS path. Two things
+change; the frequency axis is not one of them.
+
+```python
+from ddmrg_ft.models.lattice_models import TriangularJ1J2
+model = TriangularJ1J2(4, 4, J1=1.0, J2=0.125, bc="periodic")
+```
+
+**Cluster size is checked.** On a small triangular torus the next-nearest
+displacements wrap onto each other: a $3\times3$ torus leaves each site with
+**2** distinct $J_2$ neighbours instead of 6, and $3\times4$ leaves 4. Those
+clusters do not realise the model, so the constructor refuses them
+(`require_full_shells=False` to override). The smallest clean torus is
+$4\times4$ — which is why `SectorEDReference` exists: splitting ED on
+$S^z_{\rm tot}$ turns one $2^{16}$ diagonalisation into 17 small ones and
+reaches 16 sites in minutes.
+
+**Cooling switches to TDVP, and needs a warm-up.** No Trotter splitting exists
+for a long-range $H$, so TEBD is unavailable. But two-site TDVP grows each bond
+by at most a factor $d$ per sweep, and from a product state that is not enough
+for a long-range $H$: the weight it cannot represent is $O(\delta\beta)$, a
+one-off error that drags the run from second order to **first**. Neither
+`chi_max` nor `cutoff` repairs it — with the *complete* manifold the error is
+unchanged. A few untruncated Taylor steps do, because an MPO application
+multiplies the bond dimension by $D$ rather than adding $d$:
+
+| against ED | no warm-up | with warm-up | |
+|---|---|---|---|
+| $L=8$ $J_1$-$J_2$ chain, $\delta\beta=0.04$ | $1.4\times10^{-3}$ | $8.3\times10^{-6}$ | **166×** |
+| triangular $4\times3$ cylinder, $\beta=0.5$ | $1.0\times10^{-1}$ | $1.1\times10^{-3}$ | **96×** |
+
+**The variational solver is unavailable in 2D.** It needs $\mathcal L^2$, whose
+width is $D(\mathcal L)^2$ — 100 for a chain, but 7744 on a $4\times4$ torus.
+`ThermalDDMRG.choose_solver` falls back to the correction vector, which never
+forms it.
+
+*Not converged:* triangular spectral functions. The residual above is $\chi$
+truncation — a 12-site purified state saturates $\chi=200$ against an exact bond
+dimension of 4096 — and closing it needs a cheaper `MPO.apply` (zip-up at
+$O(L\chi^3D^2)$ instead of exact-then-SVD at $O(L(\chi D)^3)$).
+
 ## Method summary
 
 1. **Purify.** Physical and ancilla sites are *fused* into one site of dimension
@@ -230,14 +273,19 @@ ddmrg_ft/
              mps.py          MPS in mixed canonical form
              mpo.py          MPO, finite-state-machine builder, arithmetic, environments
   models/    spin_chain.py   XXZ / Heisenberg / XX / staggered-field / TFI
+             lattice.py      2D geometry, MPS path, reciprocal lattice
+             lattice_models.py  triangular / square J1-J2, with a cluster check
   algorithms/krylov.py       Lanczos, exp(-tau H), correction vectors, CG
              tebd.py         Trotter + TDVP imaginary time
              dmrg.py         ground-state DMRG (T = 0 reference)
              ddmrg.py        the finite-temperature correction-vector engine
              spectral.py     end-to-end driver
   benchmark/ ed_reference.py exact Lehmann + bridge to the `qed` package
+             ed_sectors.py   Sz-resolved ED — reaches 16 sites
 tests/         pytest suite (tensor algebra, purification, solvers, vs ED)
-benchmarks/    benchmark_vs_ed.py
+benchmarks/    benchmark_vs_ed.py, benchmark_chi_convergence.py,
+               benchmark_triangular.py, benchmark_tdvp_order.py,
+               plot_vs_ed.py, plot_triangular.py, make_report.py
 examples/      runnable scripts
 docs/THEORY.md derivations, conventions, references
 ```

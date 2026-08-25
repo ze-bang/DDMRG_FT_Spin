@@ -187,10 +187,29 @@ class ThermalDDMRG:
 
     # ------------------------------------------------------------------
     def thermalize(self, betas, dbeta: float = 0.02, chi_max: int = 256,
-                   cutoff: float = 1e-12, method: str = "tebd", order: int = 4):
+                   cutoff: float = 1e-12, method: str = "auto", order: int = 4):
         r"""Imaginary-time evolve :math:`|\Psi_\infty\rangle` and record
-        :math:`|\Psi_T\rangle` at each requested :math:`\beta`."""
+        :math:`|\Psi_T\rangle` at each requested :math:`\beta`.
+
+        ``method='auto'`` picks TEBD when every term is nearest-neighbour in the
+        MPS ordering and TDVP otherwise.  A 2D lattice mapped onto a chain is
+        long-ranged, so no Trotter splitting exists for it and TDVP is the only
+        option; choosing wrongly is a silent modelling error, hence the default.
+        """
         betas = sorted(float(b) for b in np.atleast_1d(betas))
+        if method == "auto":
+            nn = self.model.is_nearest_neighbour
+            method = "tebd" if nn else "tdvp"
+            if self.verbose:
+                why = ("all terms are nearest-neighbour" if nn else
+                       f"terms reach {self.model.max_term_range} sites along the "
+                       "MPS ordering, so no Trotter splitting exists")
+                print(f"[ddmrg-ft] imaginary time: {method.upper()} ({why})")
+        elif method == "tebd" and not self.model.is_nearest_neighbour:
+            raise ValueError(
+                "TEBD needs nearest-neighbour terms but this model reaches "
+                f"{self.model.max_term_range} sites along the MPS ordering; "
+                "use method='tdvp' (or 'auto')")
         psi = self.pm.infinite_temperature_state(self.sector)
         L, d = self.pm.L, self.pm.sites[0].phys.dim
         log_norm = 0.0
@@ -206,8 +225,14 @@ class ThermalDDMRG:
                                                     chi_max=chi_max, cutoff=cutoff,
                                                     order=order)
                 elif method == "tdvp":
-                    psi, info = tdvp_imaginary_time(psi, self.pm.H_P, tau, dtau=dbeta / 2,
-                                                    chi_max=chi_max, cutoff=cutoff)
+                    # the Taylor warm-up exists to open bond directions that
+                    # two-site TDVP cannot reach for a long-ranged H; a
+                    # nearest-neighbour model does not need it and is slightly
+                    # more accurate without
+                    psi, info = tdvp_imaginary_time(
+                        psi, self.pm.H_P, tau, dtau=dbeta / 2, chi_max=chi_max,
+                        cutoff=cutoff,
+                        warmup_steps=0 if self.model.is_nearest_neighbour else 4)
                 else:
                     raise ValueError(f"unknown method {method!r}")
                 log_norm += info["log_norm"]
@@ -264,9 +289,23 @@ class ThermalDDMRG:
         return src
 
     # ------------------------------------------------------------------
+    def choose_solver(self, max_L2_bond: int = 1200) -> str:
+        r"""Pick a local solver from the Liouvillian's MPO width.
+
+        The variational route needs :math:`\mathcal L^2`, whose bond dimension
+        is :math:`D_{\mathcal L}^2`.  That is 100 for a nearest-neighbour chain
+        and perfectly cheap, but a 2D lattice mapped onto a chain reaches
+        :math:`D_{\mathcal L} \sim 50\!-\!90`, so :math:`\mathcal L^2` alone
+        would cost thousands -- more than the correction vector itself.  The
+        correction-vector solver never forms :math:`\mathcal L^2`, so it stays
+        usable there.
+        """
+        D = self.pm.L_mpo.max_bond
+        return "ddmrg" if D * D <= max_L2_bond else "krylov"
+
     def spectrum(self, beta: float, omegas, eta: float, opname: str = "Sz",
                  momentum: float = None, coeffs=None, chi_max: int = 128,
-                 cutoff: float = 1e-10, solver: str = "ddmrg", n_sweeps: int = 6,
+                 cutoff: float = 1e-10, solver: str = "auto", n_sweeps: int = 6,
                  tol: float = 1e-6, mixer_alpha: float = 0.0, n_jobs: int = 1,
                  continuation: bool = True, chi_source: int = 256,
                  verbose: bool = None) -> SpectralResult:
@@ -274,7 +313,10 @@ class ThermalDDMRG:
 
         Parameters
         ----------
-        solver : {'ddmrg', 'krylov'}
+        solver : {'auto', 'ddmrg', 'krylov'}
+            ``'auto'`` picks from the Liouvillian MPO width (see
+            :meth:`choose_solver`): 2D models cannot afford
+            :math:`\mathcal L^2` and fall back to the correction vector.
             ``'ddmrg'`` minimises Jeckelmann's functional, so it returns a
             rigorous *lower bound* on :math:`I_A(\omega)` that increases
             monotonically with :math:`\chi`.  ``'krylov'`` solves for the
@@ -291,6 +333,12 @@ class ThermalDDMRG:
             Warm-start each frequency from its neighbour's correction vector.
         """
         verbose = self.verbose if verbose is None else verbose
+        if solver == "auto":
+            solver = self.choose_solver()
+            if verbose:
+                D = self.pm.L_mpo.max_bond
+                print(f"[ddmrg-ft] solver='{solver}' (D(L) = {D}, so L^2 would "
+                      f"need D = {D * D})")
         omegas = np.asarray(omegas, dtype=float)
         src = self.source(beta, opname, momentum, coeffs, chi_max=chi_source, cutoff=cutoff)
         st = self.thermal_state(beta)
@@ -352,9 +400,9 @@ def finite_temperature_spectral_function(model, beta: float, omegas, eta: float,
                                          coeffs=None, mode: str = "diff", sector=None,
                                          chi_thermal: int = 256, chi_cv: int = 128,
                                          dbeta: float = 0.02, cutoff: float = 1e-12,
-                                         solver: str = "ddmrg", n_sweeps: int = 6,
+                                         solver: str = "auto", n_sweeps: int = 6,
                                          n_jobs: int = 1, verbose: bool = False,
-                                         evolution: str = "tebd",
+                                         evolution: str = "auto",
                                          trotter_order: int = 4) -> SpectralResult:
     """One-call interface: model in, :math:`I_A(\\omega)` out."""
     run = ThermalDDMRG(model, mode=mode, sector=sector, verbose=verbose)

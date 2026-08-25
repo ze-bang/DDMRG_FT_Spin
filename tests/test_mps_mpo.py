@@ -102,3 +102,29 @@ def test_long_range_mpo_terms():
             mats[j] = Sz
         ref = ref + c * _kron(mats)
     assert np.allclose(H.to_dense(), ref, atol=1e-12)
+
+
+def test_merged_mpo_states_are_not_double_counted():
+    r"""Two terms that share a *future* merge onto one MPO state.
+
+    Their common outgoing edge must then be registered once, not once per term.
+    ``Sz_0 Sz_2`` and ``Sz_1 Sz_2`` both reach the state "apply Sz here" on bond
+    2, and before the fix the shared ``Sz`` at site 2 was added twice, doubling
+    both terms.  Nearest-neighbour chains never trigger this (their states live
+    on different bonds), which is why only 2D models exposed it.
+    """
+    from ddmrg_ft.models.spin_chain import SpinChain
+    L = 4
+    site = SpinHalfSite("Sz")
+    terms = [(1.0, [(0, "Sz"), (2, "Sz")]), (1.0, [(1, "Sz"), (2, "Sz")])]
+    m = SpinChain(L, [site] * L, terms)
+    assert np.allclose(m.H.to_dense(), m.dense_H(), atol=1e-12)
+
+
+def test_2d_lattice_mpo_matches_dense():
+    from ddmrg_ft.models.lattice_models import TriangularJ1J2
+    for Lx, Ly, J2 in [(3, 3, 0.0), (3, 3, 0.3), (3, 4, 0.25)]:
+        m = TriangularJ1J2(Lx, Ly, J1=1.0, J2=J2, require_full_shells=False)
+        Hd = m.dense_H()
+        assert np.allclose(m.H.to_dense(), Hd, atol=1e-11), f"{Lx}x{Ly} J2={J2}"
+        assert not m.is_nearest_neighbour

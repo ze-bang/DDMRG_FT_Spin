@@ -17,7 +17,7 @@ from .dmrg import two_site_theta
 from .krylov import lanczos_expm
 
 __all__ = ["bond_hamiltonians", "make_gates", "tebd_sweep", "tebd_imaginary_time",
-           "tdvp_imaginary_time"]
+           "tdvp_imaginary_time", "taylor_imaginary_step"]
 
 
 def bond_hamiltonians(sites, terms, L: int):
@@ -147,18 +147,85 @@ def tebd_imaginary_time(psi: MPS, h_bonds, tau: float, dtau: float = 0.05,
                  "dtau": dtau, "chi": psi.max_chi}
 
 
+def taylor_imaginary_step(psi: MPS, H: MPO, dtau: float, order: int = 4,
+                          chi_max: int = 200, cutoff: float = 1e-12) -> MPS:
+    r"""One step of :math:`e^{-\delta\tau H}` by a Taylor series in the MPO.
+
+    Each term is one MPO application followed by a compression, so the bond
+    dimension grows by a factor :math:`D` per order and is then truncated --
+    unlike TDVP, which is confined to the two-site tangent space and can only
+    add :math:`d` per sweep.  That is exactly what a cold start needs.
+
+    Accurate while :math:`\delta\tau\,\lVert H\rVert \lesssim 1`, so it is used
+    with small steps and only for the warm-up.
+    """
+    total = psi.copy()
+    term = psi.copy()
+    coef = 1.0
+    for k in range(1, order + 1):
+        term = H.apply(term, chi_max=chi_max, cutoff=cutoff)
+        coef *= -dtau / k
+        total = total.add(term, 1.0, coef, chi_max=chi_max, cutoff=cutoff)
+    return total
+
+
 def tdvp_imaginary_time(psi: MPS, H: MPO, tau: float, dtau: float = 0.05,
                         chi_max: int = 200, cutoff: float = 1e-12,
-                        normalize: bool = True, krylov_dim: int = 20, callback=None):
+                        normalize: bool = True, krylov_dim: int = 20, callback=None,
+                        warmup_steps: int = 4, warmup_dtau: float = 0.01,
+                        warmup_order: int = 4, warmup_chi: int = None):
     r"""Two-site TDVP for :math:`e^{-\tau H}`: works for any MPO (long range, PBC).
 
     Each two-site block is evolved forward by ``dtau/2`` and the shared single
-    site backward, the standard symmetric 2TDVP sweep.
+    site backward, the standard symmetric 2TDVP sweep.  With a complete manifold
+    this is exact to machine precision per step.
+
+    **Warm-up.** Started from a product state, two-site TDVP grows each bond by
+    at most a factor :math:`d` per sweep.  For a nearest-neighbour Hamiltonian
+    that keeps up; for a long-ranged one (any 2D lattice mapped onto a chain) it
+    does not, and the weight it cannot represent is :math:`O(\delta\tau)` -- a
+    one-off error that degrades the whole run from second to *first* order, and
+    which neither ``chi_max`` nor ``cutoff`` can repair (measured: with the
+    *complete* manifold the error is unchanged).  ``warmup_steps`` Taylor steps
+    are therefore taken first, since an MPO application multiplies the bond
+    dimension by :math:`D` rather than adding :math:`d`.  Set
+    ``warmup_steps=0`` to disable.
     """
-    n_steps = int(round(tau / dtau))
-    dtau = tau / max(n_steps, 1)
     L = psi.L
     log_norm = 0.0
+    n_warm = 0
+    if warmup_steps > 0 and tau > 0:
+        # A handful of *untruncated* Taylor steps: starting from chi = 1 the
+        # bond dimension grows by a factor D per MPO application, so three or
+        # four steps reach the working chi while each one is still cheap.  This
+        # is what opens the directions two-site TDVP cannot reach on its own.
+        dw = min(warmup_dtau, tau / warmup_steps)
+        # Each MPO application inflates the bond dimension by D before it is
+        # compressed, so the warm-up is the most expensive part of a step --
+        # roughly 2-3x the cost of the sweep.  Capping it is tempting but was
+        # measured to cost accuracy badly (on an L=8 J1-J2 chain a cap of 32
+        # took the result from 8e-6 back to 7e-4), so the default keeps the
+        # full `chi_max` and `warmup_chi` is left as an explicit lever.
+        wchi = chi_max if warmup_chi is None else min(chi_max, warmup_chi)
+        for _ in range(warmup_steps):
+            if tau <= 1e-14:
+                break
+            psi = taylor_imaginary_step(psi, H, dw, order=warmup_order,
+                                        chi_max=wchi, cutoff=cutoff)
+            psi.canonical_form(chi_max=wchi, cutoff=cutoff, normalize=False)
+            if normalize:
+                psi.move_center_to(0, chi_max=wchi, cutoff=cutoff)
+                n = psi.get_T(0).norm()
+                psi.set_T(0, psi.get_T(0) / n)
+                log_norm += np.log(n)
+            tau -= dw
+            n_warm += 1
+        if tau <= 1e-14:
+            return psi, {"log_norm": log_norm, "n_steps": n_warm, "dtau": dw,
+                         "chi": psi.max_chi, "warmup_steps": n_warm}
+
+    n_steps = int(round(tau / dtau))
+    dtau = tau / max(n_steps, 1)
     for step in range(n_steps):
         psi.canonical_form(chi_max=chi_max, cutoff=cutoff, normalize=False)
         env = MPOEnvironment(psi, H, psi)
@@ -189,4 +256,5 @@ def tdvp_imaginary_time(psi: MPS, H: MPO, tau: float, dtau: float = 0.05,
             log_norm += np.log(n)
         if callback is not None:
             callback(step + 1, (step + 1) * dtau, psi, log_norm)
-    return psi, {"log_norm": log_norm, "n_steps": n_steps, "dtau": dtau, "chi": psi.max_chi}
+    return psi, {"log_norm": log_norm, "n_steps": n_steps, "dtau": dtau,
+                 "chi": psi.max_chi, "warmup_steps": n_warm}

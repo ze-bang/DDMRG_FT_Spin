@@ -24,8 +24,9 @@ from ..mps.mpo import MPO, MPOGraph, identity_mpo, mpo_add
 from ..mps.mps import MPS
 from ..mps.site import FermionSite, IsingSite, PurificationSite, SpinHalfSite
 
-__all__ = ["SpinChain", "PurifiedModel", "XXZChain", "HeisenbergChain", "XXChain",
-           "StaggeredFieldChain", "TransverseFieldIsing", "SpinlessFermionChain"]
+__all__ = ["SpinChain", "SpinModel", "PurifiedModel", "XXZChain", "HeisenbergChain",
+           "XXChain", "StaggeredFieldChain", "TransverseFieldIsing",
+           "SpinlessFermionChain"]
 
 
 class PurifiedModel:
@@ -148,6 +149,25 @@ class SpinChain:
         self.name = name
         self.jw_string = jw_string          # 'JW' for fermions, None for spins
         self._H = None
+
+    @property
+    def is_nearest_neighbour(self) -> bool:
+        """True if every term spans at most one bond of the MPS ordering.
+
+        Only then does a Trotter (TEBD) splitting exist; 2D models mapped onto a
+        chain are long-ranged and must use TDVP.
+        """
+        for _, ops in self.terms:
+            js = sorted(j for j, _ in ops)
+            if len(js) > 2 or (len(js) == 2 and js[1] - js[0] != 1):
+                return False
+        return True
+
+    @property
+    def max_term_range(self) -> int:
+        """Longest term in MPS index distance."""
+        return max((max(j for j, _ in ops) - min(j for j, _ in ops)
+                    for _, ops in self.terms), default=0)
 
     @property
     def H(self) -> MPO:
@@ -305,3 +325,9 @@ def SpinlessFermionChain(L: int, t: float = 1.0, V: float = 0.0, mu: float = 0.0
         terms += [(-mu, [(i, "N")]) for i in range(L)]
     chain.terms = terms
     return chain
+
+
+#: ``SpinChain`` is really "a spin model on a one-dimensional ordering of
+#: sites" -- 2D lattice models use it too, via
+#: :class:`~ddmrg_ft.models.lattice_models.LatticeSpinModel`.
+SpinModel = SpinChain

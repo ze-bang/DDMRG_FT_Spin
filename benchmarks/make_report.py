@@ -33,7 +33,116 @@ def figure(light: Path, dark: Path, caption: str) -> str:
     </figure>"""
 
 
-def build(bench, form, conv, figs: Path) -> str:
+def triangular_section(tri, figs: Path) -> str:
+    """The 2D section: geometry, the TDVP order finding, and the cost."""
+    if tri is None:
+        return ""
+    ch = tri["chain"]
+    r0 = next(r for r in ch["warmup0"] if abs(r["dbeta"] - 0.04) < 1e-9)
+    r4 = next(r for r in ch["warmup4"] if abs(r["dbeta"] - 0.04) < 1e-9)
+    t = tri.get("triangular")
+    ta = next(r for r in t["rows"] if r["warmup"] == 0) if t else None
+    tc = next(r for r in t["rows"] if r["warmup"] == 4) if t else None
+
+    crows = "".join(
+        f"<tr><td>{c['Lx']}&times;{c['Ly']} {c['bc']}</td><td>{c['N']}</td>"
+        f"<td>{c['nnn_coord']}</td><td>{c['D_H']}</td><td>{c['D_L']}</td>"
+        f"<td class='num'>{c['D_L2']}</td>"
+        f"<td class='muted'>{'variational' if c['D_L2'] <= 1200 else 'correction vector'}</td>"
+        f"</tr>" for c in tri["clusters"])
+
+    loc = tri["local"]
+    lrows = "".join(
+        f"<tr><td>{k}</td>" + "".join(f"<td class='num'>{sci(v)}</td>"
+                                      for v in loc[k]) + "</tr>"
+        for k in ("nearest-neighbour", "long-range (J2=0.5)", "long-range, warm start"))
+    dths = "".join(f"<th>{d:g}</th>" for d in loc["dts"])
+
+    warm = ""
+    if ta:
+        warm = (f"<tr><td>triangular {t['Lx']}&times;{t['Ly']} cylinder, "
+                f"&beta;&nbsp;=&nbsp;{ta['beta']:g}</td>"
+                f"<td class='num'>{sci(ta['dev'])}</td>"
+                f"<td class='num'>{sci(tc['dev'])}</td>"
+                f"<td><b>{ta['dev'] / tc['dev']:.0f}&times;</b></td></tr>")
+
+    return f"""
+<section>
+  <p class="eyebrow">Check 4 &mdash; two dimensions</p>
+  <h2>The $J_1$-$J_2$ triangular antiferromagnet</h2>
+  <p class="measure">A 2D lattice becomes a chain with long-range couplings, which
+  changes two things and nothing else. The frequency axis is untouched: it is
+  still one independent correction-vector solve per &omega;, with no real time
+  and no Fourier transform.</p>
+
+{figure(figs / "triangular_geometry.png", figs / "triangular_geometry_dark.png",
+        "Nearest and next-nearest neighbours of one site on three clusters. On a "
+        "small torus the next-nearest displacements wrap onto each other, so the "
+        "site keeps only two or three distinct partners instead of six &mdash; "
+        "those clusters do not realise the model, and the constructor refuses "
+        "them by default.")}
+
+  <div class="tablewrap"><table>
+    <thead><tr><th>cluster</th><th>N</th><th>$J_2$ neighbours</th>
+      <th>D(H)</th><th>D(&#8466;)</th><th>D(&#8466;)&sup2;</th>
+      <th>solver selected</th></tr></thead>
+    <tbody>{crows}</tbody>
+  </table></div>
+
+  <h3 style="margin-top:34px">Imaginary time loses an order of convergence</h3>
+  <p class="measure">Two-site TDVP is exact per step once the variational manifold
+  is complete &mdash; but started from a product state it grows each bond by at
+  most a factor <i>d</i> per sweep. A nearest-neighbour Hamiltonian keeps up; a
+  long-ranged one does not, and the weight it cannot represent is
+  <i>O</i>(&delta;&beta;). That one-off error drags the whole run from second
+  order to first, and <b>neither the bond dimension nor the truncation cutoff
+  repairs it</b> &mdash; with the complete manifold the error is unchanged.</p>
+
+{figure(figs / "tdvp_order.png", figs / "tdvp_order_dark.png",
+        "Left: one-step error against a dense matrix exponential, manifold "
+        "complete, no truncation. Right: error against ED as a function of the "
+        "step size, with and without the warm-up.")}
+
+  <div class="tablewrap"><table>
+    <thead><tr><th>one-step error, &delta;&tau;&nbsp;=</th>{dths}</tr></thead>
+    <tbody>{lrows}</tbody>
+  </table></div>
+
+  <h3 style="margin-top:34px">What the warm-up recovers</h3>
+  <p class="measure">The cure is a handful of <i>untruncated</i> Taylor steps
+  before the sweeps begin: an MPO application multiplies the bond dimension by
+  <i>D</i> rather than adding <i>d</i>, which is exactly the channel TDVP cannot
+  open for itself.</p>
+
+{figure(figs / "triangular_cost.png", figs / "triangular_cost_dark.png",
+        "Left: the variational solver needs &#8466;&sup2;, whose width is the "
+        "square of the Liouvillian's &mdash; cheap for a chain, prohibitive on a "
+        "torus. Right: the accuracy the warm-up recovers, against ED.")}
+
+  <div class="tablewrap"><table>
+    <thead><tr><th>system</th><th>no warm-up</th><th>with warm-up</th>
+      <th>improvement</th></tr></thead>
+    <tbody>
+      <tr><td>$L=8$ $J_1$-$J_2$ chain, &beta;&nbsp;=&nbsp;1,
+        &delta;&beta;&nbsp;=&nbsp;0.04</td>
+        <td class="num">{sci(r0['dev'])}</td><td class="num">{sci(r4['dev'])}</td>
+        <td><b>{r0['dev'] / r4['dev']:.0f}&times;</b></td></tr>
+      {warm}
+    </tbody>
+  </table></div>
+
+  <p class="measure" style="margin-top:22px">What is <i>not</i> here: converged
+  triangular spectral functions. The residual above is &chi; truncation, not
+  method error &mdash; a 12-site purified state saturates &chi;&nbsp;=&nbsp;200
+  against an exact bond dimension of 4096. Closing that needs a cheaper
+  <code>MPO.apply</code>: it compresses exact-then-SVD at
+  <i>O</i>(<i>L</i>(&chi;<i>D</i>)&sup3;) where a zip-up would be
+  <i>O</i>(<i>L</i>&chi;&sup3;<i>D</i>&sup2;).</p>
+</section>
+"""
+
+
+def build(bench, form, conv, figs: Path, tri=None) -> str:
     worst = max(r["max_abs_dev"] for r in bench["rows"])
     worst_rel = max(r["rel_dev"] for r in bench["rows"])
     form_worst = max(d["max_dev"] for d in form.values())
@@ -334,6 +443,8 @@ def build(bench, form, conv, figs: Path) -> str:
   </table></div>
 </section>
 
+{triangular_section(tri, figs)}
+
 <section>
   <p class="eyebrow">Reproduce</p>
   <h2>Every number on this page</h2>
@@ -346,7 +457,11 @@ def build(bench, form, conv, figs: Path) -> str:
 <b>python benchmarks/benchmark_chi_convergence.py</b> --L 8 --beta 1.0 \\
     --chis 8 16 32 64 128 256 --nw 13 --n-jobs 12 --out chi.json
 
+<b>python benchmarks/benchmark_triangular.py</b> --Lx 4 --Ly 3 --bc cylinder
+<b>python benchmarks/benchmark_tdvp_order.py</b> --out tdvp.json
+
 <b>python benchmarks/plot_vs_ed.py</b> bench.json --chi chi.json --out figures/
+<b>python benchmarks/plot_triangular.py</b> tdvp.json --out figures/
 <b>python benchmarks/make_report.py</b> --out report.html</pre>
 </section>
 
@@ -367,13 +482,16 @@ def main():
     p.add_argument("--bench", required=True)
     p.add_argument("--form", required=True)
     p.add_argument("--chi", default="")
+    p.add_argument("--triangular", default="", help="JSON from benchmark_tdvp_order.py")
     p.add_argument("--figs", default="benchmarks/figures")
     p.add_argument("--out", default="report.html")
     args = p.parse_args()
     html = build(json.loads(Path(args.bench).read_text()),
                  json.loads(Path(args.form).read_text()),
                  json.loads(Path(args.chi).read_text()) if args.chi else None,
-                 Path(args.figs))
+                 Path(args.figs),
+                 json.loads(Path(args.triangular).read_text())
+                 if args.triangular else None)
     Path(args.out).write_text(html)
     print(args.out, f"({len(html) / 1e6:.2f} MB)")
 
