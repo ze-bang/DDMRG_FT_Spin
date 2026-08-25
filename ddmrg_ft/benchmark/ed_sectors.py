@@ -196,6 +196,7 @@ class SectorEDReference:
         I = np.zeros((nb, len(omegas)))
         m0 = np.zeros(nb)
         m1 = np.zeros(nb)
+        qfi = np.zeros(nb)
         with blas_threads(self.threads):
             for k, states in enumerate(self.sectors):
                 if states.size == 0:
@@ -231,13 +232,41 @@ class SectorEDReference:
                             I[b, i] += float(np.sum(ww * (eta / np.pi)
                                                     / (x * x + eta * eta)))
                         del wgt, ww, dd
+                        qfi[b] += _qfi_block(Amn2, w[b])
                     del Amn2, dE
                 del V, E, w
 
         return {"betas": betas, "logZ": np.log(Zsum) - betas * E0,
                 "energy": Esum / Zsum, "omegas": omegas,
                 "I": I / Zsum[:, None], "m0": m0 / Zsum, "m1": m1 / Zsum,
-                "E0": E0, "eta": eta}
+                "qfi": qfi / Zsum, "E0": E0, "eta": eta}
+
+
+def _qfi_block(Amn2: np.ndarray, w: np.ndarray, rows: int = 1024) -> float:
+    r"""Braunstein-Caves QFI for one symmetry sector, up to the global :math:`Z`.
+
+    .. math::
+        F_Q = 2\sum_{nm} \frac{(p_n-p_m)^2}{p_n+p_m}|A_{nm}|^2 ,
+        \qquad p_n = w_n / Z ,
+
+    and since :math:`(p_n-p_m)^2/(p_n+p_m) = (w_n-w_m)^2/[Z(w_n+w_m)]`, the
+    partition function is a single overall factor: each sector can be summed
+    with unnormalised Boltzmann weights and divided by :math:`Z` at the end.
+    That matters because :math:`Z` is only known once every sector is done.
+
+    Blocked over rows -- the full ``(dim, dim)`` temporaries would be several
+    gigabytes at 16 sites.
+    """
+    total = 0.0
+    n = w.size
+    for i in range(0, n, rows):
+        wi = w[i:i + rows, None]
+        num = (wi - w[None, :]) ** 2
+        den = wi + w[None, :]
+        np.divide(num, den, out=num, where=den > 0.0)
+        num[den <= 0.0] = 0.0
+        total += float(np.sum(num * Amn2[i:i + rows]))
+    return 2.0 * total
 
 
 def _cpu_count() -> int:

@@ -114,6 +114,22 @@ class SpectralResult:
             out["m0_rel_err"] = abs(m0 - out["m0_exact"]) / abs(out["m0_exact"])
         return out
 
+    def quantum_fisher_information(self, *, deconvolve: bool = False):
+        r"""QFI density :math:`f_Q` obtained by integrating this spectrum.
+
+        Uses :func:`ddmrg_ft.observables.qfi_from_spectrum`; see there for the
+        convention (this is the asymmetric :math:`S(\omega)`, so the weight
+        carries a single ``tanh``).  ``f_Q > m`` witnesses at least
+        :math:`(m+1)`-partite entanglement, provided ``A`` was normalised as
+        :math:`\sum_j a_j/\sqrt N`.
+
+        The result is only as good as the window and the broadening: check
+        ``tail_fraction`` on the returned object, and vary :math:`\eta`.
+        """
+        from ..observables import qfi_from_spectrum
+        return qfi_from_spectrum(self.omegas, self.I, self.beta,
+                                 eta=self.eta, deconvolve=deconvolve)
+
     def detailed_balance_residual(self) -> np.ndarray:
         r"""Residual of :math:`I(-\omega) = e^{-\beta\omega} I(\omega)`.
 

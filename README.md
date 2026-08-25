@@ -195,15 +195,74 @@ multiplies the bond dimension by $D$ rather than adding $d$:
 | $L=8$ $J_1$-$J_2$ chain, $\delta\beta=0.04$ | $1.4\times10^{-3}$ | $8.3\times10^{-6}$ | **166×** |
 | triangular $4\times3$ cylinder, $\beta=0.5$ | $1.0\times10^{-1}$ | $1.1\times10^{-3}$ | **96×** |
 
+**The warm-up step size has to scale with $\delta\tau$.** Pinned at a constant
+it silently becomes the accuracy floor, and *no* convergence parameter reaches
+it: the 6-site triangular cluster sat at $5.42\times10^{-4}$ in $\langle
+H\rangle_T$ for $\delta\beta = 0.02$, $0.01$ and $0.005$ alike, because
+shrinking $\delta\beta$ never touched the warm-up. `warmup_dtau` therefore
+defaults to $\delta\tau/5$. More warm-up is **not** monotonically better --
+16 steps at $0.01$ gave $5.5\times10^{-2}$, seventy times worse than 4 -- so
+the knob to reach for is a smaller step, not more of them.
+
 **The variational solver is unavailable in 2D.** It needs $\mathcal L^2$, whose
 width is $D(\mathcal L)^2$ — 100 for a chain, but 7744 on a $4\times4$ torus.
 `ThermalDDMRG.choose_solver` falls back to the correction vector, which never
 forms it.
 
-*Not converged:* triangular spectral functions. The residual above is $\chi$
-truncation — a 12-site purified state saturates $\chi=200$ against an exact bond
-dimension of 4096 — and closing it needs a cheaper `MPO.apply` (zip-up at
-$O(L\chi^3D^2)$ instead of exact-then-SVD at $O(L(\chi D)^3)$).
+**Verified against ED at exact $\chi$.** On a 6-site triangular cluster
+($3\times2$ open, $J_2/J_1 = 0.5$) the purified bond dimension is exactly
+$4^3 = 64$, so $\chi = 64$ truncates nothing and the comparison isolates the
+method:
+
+| $\beta$ | peak $I_A$ | max abs deviation | of peak |
+|---|---|---|---|
+| 0.5 | 0.0678 | $1.2\times10^{-7}$ | 0.00018% |
+| 2.0 | 0.0712 | $2.8\times10^{-5}$ | 0.04% |
+
+![triangular vs ED](benchmarks/figures/triangular_vs_ed.png)
+
+*Larger clusters are not converged.* The $4\times3$ cylinder at $\chi=128$
+reaches $2.75\%$ of peak: that residual is $\chi$ truncation — a 12-site
+purified state saturates $\chi=200$ against an exact bond dimension of 4096 —
+and closing it needs a cheaper `MPO.apply` (zip-up at $O(L\chi^3D^2)$ instead
+of exact-then-SVD at $O(L(\chi D)^3)$).
+
+## Quantum Fisher information
+
+$f_Q$ witnesses multipartite entanglement: $f_Q > m$ means the thermal state
+cannot be written with fewer than $(m{+}1)$-partite entanglement. It is a double
+sum over the whole spectrum, so no tensor network evaluates it directly — but it
+is a frequency integral over the spectral function, which is exactly what this
+package computes.
+
+```python
+res = run.spectrum(beta, omegas, eta, coeffs=coeffs)
+print(res.quantum_fisher_information())      # QFIResult(f_Q=..., depth>=..., tail=...)
+```
+
+**The exponent on the $\tanh$ depends on what it multiplies**, and getting it
+backwards costs 15% at $\beta = 0.3$. All three of these are identical, and
+`tests/test_fisher.py` pins each against the Braunstein–Caves double sum:
+
+$$f_Q = \frac4\pi\!\int_0^\infty\!\!\tanh\tfrac{\beta\omega}2\,\chi''
+      = 4\!\int_0^\infty\!\!\tanh^2\tfrac{\beta\omega}2\,[S(\omega){+}S(-\omega)]
+      = 4\!\int_0^\infty\!\!\tanh\tfrac{\beta\omega}2(1{-}e^{-\beta\omega})S(\omega)$$
+
+This package computes the asymmetric $S(\omega)$, so it uses the last form.
+
+**Broadening bias is $O(\eta)$, not $O(\eta^2)$** — a Lorentzian has a
+divergent second moment — so one $\eta$ is never enough. Integrating the ED
+spectrum of a 10-site Heisenberg chain against the exact QFI:
+
+| $\eta$ | $\beta = 0.5$ | $\beta = 2.0$ |
+|---|---|---|
+| 0.20 | $1.9\times10^{-1}$ | $4.4\times10^{-3}$ |
+| 0.05 | $5.0\times10^{-2}$ | $1.2\times10^{-3}$ |
+| 0.025 | $2.5\times10^{-2}$ | $6.2\times10^{-4}$ |
+| `qfi_extrapolate` | $\mathbf{3.7\times10^{-4}}$ | $\mathbf{3.7\times10^{-5}}$ |
+
+`QFIResult.tail_fraction` reports how much weight sits at the top of the grid:
+extrapolating $\eta$ does nothing for a window that is too narrow.
 
 ## Method summary
 
@@ -280,12 +339,14 @@ ddmrg_ft/
              dmrg.py         ground-state DMRG (T = 0 reference)
              ddmrg.py        the finite-temperature correction-vector engine
              spectral.py     end-to-end driver
+  observables/fisher.py     quantum Fisher information from a spectrum
   benchmark/ ed_reference.py exact Lehmann + bridge to the `qed` package
              ed_sectors.py   Sz-resolved ED — reaches 16 sites
 tests/         pytest suite (tensor algebra, purification, solvers, vs ED)
 benchmarks/    benchmark_vs_ed.py, benchmark_chi_convergence.py,
                benchmark_triangular.py, benchmark_tdvp_order.py,
-               plot_vs_ed.py, plot_triangular.py, make_report.py
+               plot_vs_ed.py, plot_triangular.py,
+               plot_triangular_verification.py, make_report.py
 examples/      runnable scripts
 docs/THEORY.md derivations, conventions, references
 ```

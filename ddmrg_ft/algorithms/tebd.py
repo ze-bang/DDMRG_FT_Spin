@@ -172,7 +172,7 @@ def taylor_imaginary_step(psi: MPS, H: MPO, dtau: float, order: int = 4,
 def tdvp_imaginary_time(psi: MPS, H: MPO, tau: float, dtau: float = 0.05,
                         chi_max: int = 200, cutoff: float = 1e-12,
                         normalize: bool = True, krylov_dim: int = 20, callback=None,
-                        warmup_steps: int = 4, warmup_dtau: float = 0.01,
+                        warmup_steps: int = 4, warmup_dtau: float | None = None,
                         warmup_order: int = 4, warmup_chi: int = None):
     r"""Two-site TDVP for :math:`e^{-\tau H}`: works for any MPO (long range, PBC).
 
@@ -189,7 +189,10 @@ def tdvp_imaginary_time(psi: MPS, H: MPO, tau: float, dtau: float = 0.05,
     *complete* manifold the error is unchanged).  ``warmup_steps`` Taylor steps
     are therefore taken first, since an MPO application multiplies the bond
     dimension by :math:`D` rather than adding :math:`d`.  Set
-    ``warmup_steps=0`` to disable.
+    ``warmup_steps=0`` to disable.  ``warmup_dtau`` defaults to ``dtau/5``;
+    more warm-up is *not* monotonically better -- on the 6-site triangular
+    cluster 16 steps at 0.01 was 5.5e-2, seventy times worse than 4 steps, so
+    the knob to reach for is a smaller step, not more of them.
     """
     L = psi.L
     log_norm = 0.0
@@ -199,7 +202,15 @@ def tdvp_imaginary_time(psi: MPS, H: MPO, tau: float, dtau: float = 0.05,
         # bond dimension grows by a factor D per MPO application, so three or
         # four steps reach the working chi while each one is still cheap.  This
         # is what opens the directions two-site TDVP cannot reach on its own.
-        dw = min(warmup_dtau, tau / warmup_steps)
+        # The warm-up step size must SCALE WITH dtau, or it silently becomes the
+        # accuracy floor: with it pinned at 0.01 the 6-site triangular cluster
+        # sat at 5.4e-4 in <H>_T no matter how small dtau got (0.02, 0.01 and
+        # 0.005 all gave 5.42e-4), because shrinking dtau never touched the
+        # warm-up.  Dropping the warm-up step to 0.002 took the same run to
+        # 3.0e-5.  A fifth of dtau is small enough to stay out of the way while
+        # still opening the bond directions in a few applications.
+        dw = dtau / 5.0 if warmup_dtau is None else warmup_dtau
+        dw = min(dw, tau / warmup_steps)
         # Each MPO application inflates the bond dimension by D before it is
         # compressed, so the warm-up is the most expensive part of a step --
         # roughly 2-3x the cost of the sweep.  Capping it is tempting but was
