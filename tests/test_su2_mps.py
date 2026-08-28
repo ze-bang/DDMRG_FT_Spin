@@ -135,6 +135,19 @@ def test_spectrum_matches_abelian_up_to_the_multiplet_factor():
     assert np.allclose(res1.I / 3.0, res2.I, rtol=2e-4, atol=1e-8)
 
 
+def test_two_point_correlations_match_abelian_over_three():
+    from ddmrg_ft.observables.correlations import two_point_correlations
+    L, beta = 6, 1.0
+    m_su2, m_ab = _models(L)
+    r1, r2 = ThermalDDMRG(m_su2), ThermalDDMRG(m_ab)
+    r1.thermalize([beta], dbeta=0.01, chi_max=100, cutoff=1e-14)
+    r2.thermalize([beta], dbeta=0.01, chi_max=100, cutoff=1e-14)
+    C1 = two_point_correlations(r1.thermal_state(beta).psi, "P:S") / 3.0
+    C2 = two_point_correlations(r2.thermal_state(beta).psi, "P:Sz")
+    assert np.allclose(np.diag(C1).real, 0.25, atol=1e-10)
+    assert np.allclose(C1, C2, atol=2e-6)
+
+
 def test_save_load_round_trip(tmp_path):
     from ddmrg_ft.io import load_mps, save_mps
     m, _ = _models(4)

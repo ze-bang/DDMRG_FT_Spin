@@ -51,6 +51,8 @@ def two_point_correlations(psi, op_left: str, op_right: str = None,
     """
     op_right = op_left if op_right is None else op_right
     sites = psi.sites if sites is None else sites
+    if getattr(sites[0], "is_vector", lambda n: False)(op_left):
+        return _two_point_vector_correlations(psi, op_left, sites)
     L = psi.L
     psi.canonical_form(chi_max=None, cutoff=0.0, normalize=False)
     C = np.zeros((L, L), dtype=complex)
@@ -107,3 +109,47 @@ def structure_factor_on_grid(C: np.ndarray, positions: np.ndarray,
     ph = np.exp(-1j * (positions @ qs.T))               # (N, M)
     out = np.einsum("im,ij,jm->m", np.conj(ph), C, ph, optimize=True)
     return np.real(out) / len(positions)
+
+
+def _two_point_vector_correlations(psi, name: str, sites) -> np.ndarray:
+    r"""``C_ij = <S_i . S_j>`` for an SU(2)-symmetric state and a *vector*
+    operator (all three components, so ``C_ii = 3/4`` for spin-1/2).
+
+    Same transfer sweep as the abelian routine, with the operator-spin leg of
+    the opening operator threaded through the environment and closed by the
+    contragredient operator at ``j``.  Contracting the two spin-1 legs is the
+    invariant pairing, i.e. the sum over components.  Divide by 3 for the
+    ``zz`` component of a singlet state.
+    """
+    L = psi.L
+    psi.canonical_form(chi_max=None, cutoff=0.0, normalize=False)
+    C = np.zeros((L, L), dtype=complex)
+    for i in range(L):
+        psi.move_center_to(i, chi_max=None, cutoff=0.0)
+        Ti = psi.get_T(i)
+        nrm = complex(inner(Ti, Ti))
+        if abs(nrm) < 1e-300:
+            continue
+        op = sites[i].vector_op(name, "open")            # [k, p, p*], k outgoing
+        cl = sites[i].vector_op(name, "close")           # [k, p, p*], k incoming
+        # on-site: sum_mu <open_mu close_mu> -- close acts first
+        x = tensordot(cl, Ti, (["p*"], ["p"])).transpose(["vL", "k", "p", "vR"])
+        x = tensordot(op, x, (["p*", "k"], ["p", "k"])).transpose(["vL", "p", "vR"])
+        C[i, i] = complex(inner(Ti, x)) / nrm
+        # E[k, vR*, vR] = sum conj(T)_{vL,p*,vR*} open[k]_{p,p*} T_{vL,p,vR}
+        OT = tensordot(op, Ti, (["p*"], ["p"]))          # k, p, vL, vR
+        E = tensordot(Ti.conj(), OT, (["vL*", "p*"], ["vL", "p"]))   # vR*, k, vR
+        E = E.transpose(["k", "vR*", "vR"]).iset_leg_labels(["k", "vR*", "vR"])
+        for j in range(i + 1, L):
+            Tj = psi.get_T(j)
+            x = tensordot(E, Tj, (["vR"], ["vL"]))                 # k, vR*, p, vR
+            xo = tensordot(cl, x, (["p*", "k"], ["p", "k"]))       # p, vR*, vR
+            xo = xo.transpose(["vR*", "p", "vR"])
+            val = tensordot(Tj.conj(), xo, (["vL*", "p*"], ["vR*", "p"]))   # vR*, vR
+            C[i, j] = complex(np.trace(val.to_ndarray())) / nrm
+            E = tensordot(Tj.conj(), x, (["vL*", "p*"], ["vR*", "p"]))     # vR*, k, vR
+            E = E.transpose(["k", "vR*", "vR"]).iset_leg_labels(["k", "vR*", "vR"])
+    for i in range(L):
+        for j in range(i):
+            C[i, j] = np.conj(C[j, i])
+    return C
