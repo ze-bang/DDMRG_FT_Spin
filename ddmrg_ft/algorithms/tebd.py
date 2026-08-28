@@ -284,6 +284,7 @@ def tdvp_imaginary_time(psi: MPS, H: MPO, tau: float, dtau: float = 0.05,
     L = psi.L
     log_norm = 0.0
     n_warm = 0
+    trunc = 0.0
     if warmup_steps > 0 and tau > 0:
         # A handful of *untruncated* Taylor steps: starting from chi = 1 the
         # bond dimension grows by a factor D per MPO application, so three or
@@ -320,8 +321,17 @@ def tdvp_imaginary_time(psi: MPS, H: MPO, tau: float, dtau: float = 0.05,
             n_warm += 1
         if tau <= 1e-14:
             return psi, {"log_norm": log_norm, "n_steps": n_warm, "dtau": dw,
-                         "chi": psi.max_chi, "warmup_steps": n_warm}
+                         "chi": psi.max_chi, "warmup_steps": n_warm,
+                         "trunc_err": trunc}
 
+    # Discarded weight, summed over every two-site split in every sweep.  This
+    # used to be absent from the returned dict, so ThermalLadder's
+    # ``info.get("trunc_err", 0.0)`` silently recorded 0.0 for every rung of
+    # every 2D run -- and 2D is *always* the TDVP path, because a lattice mapped
+    # onto a chain is long-ranged and has no Trotter splitting.  A convergence
+    # check that reports exactly zero while chi sits pinned at chi_max is worse
+    # than no check at all: it reads as "converged".  It is not: on the 6x6 at
+    # chi = 256, S(b2/2) at J2 = 0 came out 77% high against chi = 512.
     n_steps = int(round(tau / dtau))
     dtau = tau / max(n_steps, 1)
     for step in range(n_steps):
@@ -345,7 +355,7 @@ def tdvp_imaginary_time(psi: MPS, H: MPO, tau: float, dtau: float = 0.05,
                 theta = two_site_theta(psi, i)
                 heff = TwoSiteEffH(env, i)
                 theta = lanczos_expm(heff.matvec, theta, -0.5 * dtau, n_max=krylov_dim)
-                split_two_site(psi, i, theta, direction, chi_max, cutoff)
+                trunc += split_two_site(psi, i, theta, direction, chi_max, cutoff)
                 env.del_LP(i + 1)
                 env.del_RP(i + 1)
                 # backward evolution of the single site shared by consecutive bonds
@@ -366,4 +376,5 @@ def tdvp_imaginary_time(psi: MPS, H: MPO, tau: float, dtau: float = 0.05,
         if callback is not None:
             callback(step + 1, (step + 1) * dtau, psi, log_norm)
     return psi, {"log_norm": log_norm, "n_steps": n_steps, "dtau": dtau,
-                 "chi": psi.max_chi, "warmup_steps": n_warm}
+                 "chi": psi.max_chi, "warmup_steps": n_warm,
+                 "trunc_err": trunc}
