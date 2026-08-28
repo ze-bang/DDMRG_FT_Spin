@@ -1174,3 +1174,102 @@ class FlatSpace:
         blocks = [np.ascontiguousarray(flat[o:o + int(np.prod(sh))]).reshape(sh)
                   for o, sh in zip(self.offsets, self.shapes)]
         return res._set_blocks(blocks, list(self.keys))
+
+
+# ======================================================================
+# SU(2) dispatch
+# ======================================================================
+# The algorithms import these names and call them on whatever tensor type the
+# MPS carries.  An SU(2) tensor is a different class with the same API, so
+# every module-level entry point routes on type.  Wrapping here -- once, at
+# the bottom of the module -- keeps every algorithm file untouched.
+from . import su2 as _su2  # noqa: E402
+
+_ab_tensordot, _ab_svd, _ab_qr = tensordot, svd, qr
+_ab_inner, _ab_norm, _ab_outer = inner, norm, outer
+_ab_add_trivial_leg, _ab_squeeze_leg = add_trivial_leg, squeeze_leg
+_ab_eye_like, _ab_diag, _ab_concat_legs = eye_like, diag, concat_legs
+_ab_flat_of = FlatSpace.of.__func__
+
+
+def _is_su2(x) -> bool:
+    return isinstance(x, (_su2.SU2Tensor, _su2.SU2Leg))
+
+
+def tensordot(a, b, axes=2):
+    if _is_su2(a):
+        return _su2.tensordot(a, b, axes)
+    return _ab_tensordot(a, b, axes)
+
+
+def svd(a, cutoff: float = 0.0, chi_max=None, svd_min: float = 0.0,
+        inner_labels=("vR", "vL"), normalize_to=None):
+    if _is_su2(a):
+        return _su2.svd(a, cutoff, chi_max, svd_min, inner_labels, normalize_to)
+    return _ab_svd(a, cutoff, chi_max, svd_min, inner_labels, normalize_to)
+
+
+def qr(a, mode: str = "reduced", inner_labels=("vR", "vL"), pos_diag_r: bool = True):
+    if _is_su2(a):
+        return _su2.qr(a, mode, inner_labels, pos_diag_r)
+    return _ab_qr(a, mode, inner_labels, pos_diag_r)
+
+
+def inner(a, b, do_conj: bool = True):
+    if _is_su2(a):
+        return _su2.inner(a, b, do_conj)
+    return _ab_inner(a, b, do_conj)
+
+
+def norm(a):
+    return a.norm()
+
+
+def outer(a, b):
+    if _is_su2(a):
+        return _su2.outer(a, b)
+    return _ab_outer(a, b)
+
+
+def add_trivial_leg(t, pos: int = 0, label=None, qconj: int = 1):
+    if _is_su2(t):
+        return _su2.add_trivial_leg(t, pos, label, qconj)
+    return _ab_add_trivial_leg(t, pos, label, qconj)
+
+
+def squeeze_leg(t, pos: int = 0):
+    if _is_su2(t):
+        return _su2.squeeze_leg(t, pos)
+    return _ab_squeeze_leg(t, pos)
+
+
+def eye_like(leg, dtype=np.float64, labels=None):
+    if _is_su2(leg):
+        return _su2.eye_like(leg, dtype, labels)
+    return _ab_eye_like(leg, dtype, labels)
+
+
+def diag(s, leg, dtype=np.float64, labels=None):
+    if _is_su2(leg):
+        return _su2.diag(s, leg, dtype, labels)
+    return _ab_diag(s, leg, dtype, labels)
+
+
+def concat_legs(la, lb):
+    if _is_su2(la):
+        return _su2.concat_legs(la, lb)
+    return _ab_concat_legs(la, lb)
+
+
+def _flat_of(cls, t):
+    if _is_su2(t):
+        return _su2.SU2FlatSpace.of(t)
+    return _ab_flat_of(cls, t)
+
+
+FlatSpace.of = classmethod(_flat_of)
+
+
+def is_su2(x) -> bool:
+    """Public type check used by the MPS/MPO layer."""
+    return _is_su2(x)

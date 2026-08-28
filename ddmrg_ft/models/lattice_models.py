@@ -30,7 +30,7 @@ from collections import Counter
 
 from ..mps.site import SpinHalfSite
 from .lattice import Lattice, triangular
-from .spin_chain import SpinChain, _neighbour_terms
+from .spin_chain import SpinChain, _neighbour_terms, _site_for
 
 __all__ = ["LatticeSpinModel", "TriangularJ1J2", "SquareJ1J2", "shell_coordination"]
 
@@ -65,8 +65,8 @@ class LatticeSpinModel(SpinChain):
         return f"LatticeSpinModel({self.name!r}, {self.lattice!r})"
 
 
-def _heisenberg_terms(bonds, J):
-    return _neighbour_terms(bonds, J, J)
+def _heisenberg_terms(bonds, J, conserve="Sz"):
+    return _neighbour_terms(bonds, J, J, "SU2" if conserve == "SU2" else ("Sz", "Sp", "Sm"))
 
 
 def TriangularJ1J2(Lx: int, Ly: int, J1: float = 1.0, J2: float = 0.0,
@@ -97,11 +97,11 @@ def TriangularJ1J2(Lx: int, Ly: int, J1: float = 1.0, J2: float = 0.0,
                 f"{c2} (NNN): the next-nearest shell aliases onto itself, so this "
                 "cluster does not realise the J1-J2 model. The smallest clean "
                 "torus is 4x4; pass require_full_shells=False to override.")
-    site = SpinHalfSite(conserve)
+    site = _site_for(conserve)
     sites = [site] * lat.N
-    terms = _heisenberg_terms(lat.bonds(1), J1)
+    terms = _heisenberg_terms(lat.bonds(1), J1, conserve)
     if J2 != 0:
-        terms += _heisenberg_terms(lat.bonds(2), J2)
+        terms += _heisenberg_terms(lat.bonds(2), J2, conserve)
     if hz != 0:
         terms += [(-hz, [(i, "Sz")]) for i in range(lat.N)]
     return LatticeSpinModel(lat, sites, terms,
@@ -114,11 +114,11 @@ def SquareJ1J2(Lx: int, Ly: int, J1: float = 1.0, J2: float = 0.0,
     r""":math:`J_1`-:math:`J_2` Heisenberg model on a square lattice."""
     from .lattice import square
     lat = square(Lx, Ly, bc, order)
-    site = SpinHalfSite(conserve)
+    site = _site_for(conserve)
     sites = [site] * lat.N
-    terms = _heisenberg_terms(lat.bonds(1), J1)
+    terms = _heisenberg_terms(lat.bonds(1), J1, conserve)
     if J2 != 0:
-        terms += _heisenberg_terms(lat.bonds(2), J2)
+        terms += _heisenberg_terms(lat.bonds(2), J2, conserve)
     if hz != 0:
         terms += [(-hz, [(i, "Sz")]) for i in range(lat.N)]
     return LatticeSpinModel(lat, sites, terms,

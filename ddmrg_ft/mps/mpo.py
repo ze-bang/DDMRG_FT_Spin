@@ -23,7 +23,8 @@ from collections import defaultdict
 import numpy as np
 
 from ..linalg.charges import QTYPE, LegCharge, LegPipe, make_pipe
-from ..linalg.symtensor import SymTensor, qr, svd, tensordot, concat_legs
+from ..linalg.symtensor import SymTensor, qr, svd, tensordot, concat_legs, is_su2
+from ..linalg import su2 as _su2
 from .mps import MPS
 
 __all__ = ["MPO", "MPOGraph", "MPOEnvironment", "identity_mpo", "TwoSiteEffH", "OneSiteEffH", "OverlapEnvironment", "ZeroSiteEffH", "variational_compress", "variational_apply", "zipup_apply",
@@ -52,6 +53,8 @@ class MPO:
 
     @property
     def total_charge(self):
+        if is_su2(self._W[-1].get_leg("wR")):
+            return int(self._W[-1].get_leg("wR").jj[0])
         """Net charge the operator injects (zero for a Hamiltonian)."""
         leg = self._W[-1].get_leg("wR")
         return self.chinfo.make_valid(-leg.qconj * leg.charges[0])
@@ -195,11 +198,11 @@ class MPO:
             t = tensordot(self._W[i], psi.get_T(i), (["p*"], ["p"]))
             # legs: wL, p, wR, vL, vR
             t = t.transpose(["wL", "vL", "p", "wR", "vR"])
-            pL = make_pipe([t.get_leg("wL"), t.get_leg("vL")], qconj=+1)
-            pR = make_pipe([t.get_leg("wR"), t.get_leg("vR")], qconj=-1)
+            pL = _make_pipe([t.get_leg("wL"), t.get_leg("vL")], qconj=+1)
+            pR = _make_pipe([t.get_leg("wR"), t.get_leg("vR")], qconj=-1)
             t = t.combine_legs([["wL", "vL"], ["wR", "vR"]], pipes=[pL, pR])
             t.iset_leg_labels(["vL", "p", "vR"])
-            t.legs = [l.as_leg_charge() if isinstance(l, LegPipe) else l for l in t.legs]
+            _drop_pipes(t)
             tensors.append(t)
         res = MPS(psi.sites, tensors, center=None, norm=psi.norm)
         return res
@@ -363,6 +366,8 @@ class MPOGraph:
 
 
 def identity_mpo(sites, name: str = "Id") -> MPO:
+    if is_su2_site(sites[0]):
+        return _su2_identity_mpo(sites, name)
     """The identity operator as an MPO of bond dimension one."""
     chinfo = sites[0].leg.chinfo
     leg = LegCharge.from_degeneracies(chinfo, chinfo.make_valid(None)[None, :], [1], qconj=+1)
@@ -385,16 +390,18 @@ def mpo_multiply(A: MPO, B: MPO, name: str = "") -> MPO:
         wb = B.get_W(i).replace_labels(["wL", "wR"], ["wbL", "wbR"])
         t = tensordot(wa, wb, (["p*"], ["p"]))       # waL, p, waR, wbL, p*, wbR
         t = t.transpose(["waL", "wbL", "p", "p*", "waR", "wbR"])
-        pL = make_pipe([t.get_leg("waL"), t.get_leg("wbL")], qconj=+1)
-        pR = make_pipe([t.get_leg("waR"), t.get_leg("wbR")], qconj=-1)
+        pL = _make_pipe([t.get_leg("waL"), t.get_leg("wbL")], qconj=+1)
+        pR = _make_pipe([t.get_leg("waR"), t.get_leg("wbR")], qconj=-1)
         t = t.combine_legs([["waL", "wbL"], ["waR", "wbR"]], pipes=[pL, pR])
         t.iset_leg_labels(["wL", "p", "p*", "wR"])
-        t.legs = [l.as_leg_charge() if isinstance(l, LegPipe) else l for l in t.legs]
+        _drop_pipes(t)
         Ws.append(t)
     return MPO(A.sites, Ws, name or f"({A.name})({B.name})")
 
 
 def mpo_add(A: MPO, B: MPO, name: str = "") -> MPO:
+    if is_su2(A.get_W(0)):
+        return _su2_mpo_add(A, B, name)
     """Operator sum ``A + B`` (bond dimensions add)."""
     qa = A.get_W(A.L - 1).get_leg("wR")
     qb = B.get_W(B.L - 1).get_leg("wR")
@@ -408,6 +415,8 @@ def mpo_add(A: MPO, B: MPO, name: str = "") -> MPO:
 
 
 def _direct_sum_W(w1: SymTensor, w2: SymTensor, first: bool, last: bool) -> SymTensor:
+    if is_su2(w1):
+        return _su2.direct_sum(w1, w2, first, last, ("wL", "wR"))
     chinfo = w1.chinfo
     lp, lpc = w1.get_leg("p"), w1.get_leg("p*")
     l1L, l1R = w1.get_leg("wL"), w1.get_leg("wR")
@@ -433,6 +442,8 @@ def _direct_sum_W(w1: SymTensor, w2: SymTensor, first: bool, last: bool) -> SymT
 # environments and effective operators
 # ======================================================================
 def _unit_boundary(legs, labels) -> SymTensor:
+    if is_su2(legs[0]):
+        return _su2.unit_boundary(legs, labels)
     """Rank-3 tensor of all-ones on dimension-one legs."""
     chinfo = legs[0].chinfo
     q = chinfo.make_valid(sum(l.qconj * l.charges[0] for l in legs))
@@ -600,6 +611,8 @@ class OverlapEnvironment:
 
 
 def _unit_boundary2(l0, l1, labels) -> SymTensor:
+    if is_su2(l0):
+        return _su2.unit_boundary([l0, l1], labels)
     chinfo = l0.chinfo
     q = chinfo.make_valid(l0.qconj * l0.charges[0] + l1.qconj * l1.charges[0])
     return SymTensor.from_ndarray(np.ones((l0.ind_len, l1.ind_len)), [l0, l1],
@@ -630,6 +643,9 @@ def split_two_site(psi: MPS, i: int, theta: SymTensor, direction: str = "right",
 
 
 def _drop_pipes(t: SymTensor) -> SymTensor:
+    if is_su2(t):
+        t.legs = [l.as_leg() if isinstance(l, _su2.SU2Pipe) else l for l in t.legs]
+        return t
     """Replace any :class:`LegPipe` legs by the equivalent plain ``LegCharge``."""
     t.legs = [l.as_leg_charge() if isinstance(l, LegPipe) else l for l in t.legs]
     return t
@@ -661,7 +677,7 @@ def zipup_apply(W: "MPO", psi: MPS, chi_max=None, cutoff: float = 1e-12,
     # site 0: both left legs are trivial, so fusing them is free
     t = tensordot(W.get_W(0), psi.get_T(0), (["p*"], ["p"]))
     t = t.transpose(["wL", "vL", "p", "wR", "vR"])
-    pL = make_pipe([t.get_leg("wL"), t.get_leg("vL")], qconj=+1)
+    pL = _make_pipe([t.get_leg("wL"), t.get_leg("vL")], qconj=+1)
     C = _drop_pipes(t.combine_legs([["wL", "vL"]], pipes=[pL]))
     C.iset_leg_labels(["vL", "p", "wR", "vR"])
 
@@ -678,7 +694,7 @@ def zipup_apply(W: "MPO", psi: MPS, chi_max=None, cutoff: float = 1e-12,
         C = C.transpose(["vL", "p", "wR", "vR"])
 
     # last site: the trailing wR and vR are both trivial, fuse them into vR
-    pR = make_pipe([C.get_leg("wR"), C.get_leg("vR")], qconj=-1)
+    pR = _make_pipe([C.get_leg("wR"), C.get_leg("vR")], qconj=-1)
     last = _drop_pipes(C.combine_legs([["wR", "vR"]], pipes=[pR]))
     tensors[L - 1] = last.iset_leg_labels(["vL", "p", "vR"])
 
@@ -762,3 +778,37 @@ def variational_compress(target: MPS, guess: MPS, n_sweeps: int = 2, chi_max=Non
         prev = cur
     guess.norm = target.norm
     return guess
+
+
+# ======================================================================
+# SU(2) helpers (dispatched to from the functions above)
+# ======================================================================
+def is_su2_site(site) -> bool:
+    from .su2_site import is_su2_site as _f
+    return _f(site)
+
+
+def _make_pipe(legs, qconj: int = 1):
+    if is_su2(legs[0]):
+        return _su2.make_su2_pipe(legs, qconj)
+    return make_pipe(legs, qconj)
+
+
+def _su2_identity_mpo(sites, name: str = "Id") -> MPO:
+    leg = _su2.SU2Leg.from_trivial(1, +1)
+    Ws = []
+    for s in sites:
+        dense = np.eye(s.dim).reshape(1, s.dim, s.dim, 1)
+        Ws.append(_su2.SU2Tensor.from_ndarray(dense, [leg, s.leg, s.leg.conj(), leg.conj()],
+                                              labels=["wL", "p", "p*", "wR"]))
+    return MPO(sites, Ws, name)
+
+
+def _su2_mpo_add(A: MPO, B: MPO, name: str = "") -> MPO:
+    qa = A.get_W(A.L - 1).get_leg("wR")
+    qb = B.get_W(B.L - 1).get_leg("wR")
+    if not np.array_equal(qa.jj, qb.jj):
+        raise ValueError("cannot add MPOs carrying different total spin")
+    Ws = [_su2.direct_sum(A.get_W(i), B.get_W(i), first=(i == 0), last=(i == A.L - 1),
+                          vlabels=("wL", "wR")) for i in range(A.L)]
+    return MPO(A.sites, Ws, name or f"({A.name})+({B.name})")

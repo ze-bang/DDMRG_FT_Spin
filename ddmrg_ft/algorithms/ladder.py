@@ -97,7 +97,7 @@ class ThermalLadder:
         self._at_cap = 0
         self.verbose = verbose
         if method == "auto":
-            method = "tebd" if model.is_nearest_neighbour else "tdvp"
+            method = "tebd" if (model.is_nearest_neighbour and not _is_su2_site(model.sites[0])) else "tdvp"
         self.method = method
         self._h_bonds = None
         self._hnorm = None
@@ -177,7 +177,7 @@ class ThermalLadder:
             for strength, ops in self.model.terms:
                 p = abs(complex(strength))
                 for j, name in ops:
-                    p *= float(np.linalg.norm(self.model.sites[j].get_dense(name), 2))
+                    p *= _op_norm(self.model.sites[j], name)
                 total += p
             self._hnorm = float(total)
         return self._hnorm
@@ -337,3 +337,16 @@ class ThermalLadder:
     def __repr__(self):
         return (f"ThermalLadder(beta={self.beta:.6g}, chi={self.psi.max_chi}, "
                 f"steps={self.n_steps}, method={self.method!r})")
+
+
+def _op_norm(site, name: str) -> float:
+    """Spectral norm of a site operator; SU(2) sites know theirs directly."""
+    f = getattr(site, "op_norm", None)
+    if f is not None:
+        return float(f(name))
+    return float(np.linalg.norm(site.get_dense(name), 2))
+
+
+def _is_su2_site(site) -> bool:
+    from ..mps.su2_site import is_su2_site
+    return is_su2_site(site)

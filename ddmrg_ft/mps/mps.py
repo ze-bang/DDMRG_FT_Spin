@@ -16,7 +16,8 @@ from __future__ import annotations
 import numpy as np
 
 from ..linalg.charges import QTYPE, LegCharge
-from ..linalg.symtensor import SymTensor, inner, qr, svd, tensordot, concat_legs
+from ..linalg.symtensor import SymTensor, inner, qr, svd, tensordot, concat_legs, is_su2
+from ..linalg import su2 as _su2
 
 __all__ = ["MPS"]
 
@@ -53,6 +54,8 @@ class MPS:
     # ------------------------------------------------------------------
     @classmethod
     def from_product_state(cls, sites, vectors, tol: float = 1e-12) -> "MPS":
+        if _is_su2_site(sites[0]):
+            return _su2_product_state(cls, sites, vectors)
         """Bond-dimension-one MPS.  Each ``vectors[i]`` must lie in one charge sector."""
         chinfo = sites[0].leg.chinfo
         L = len(sites)
@@ -164,6 +167,9 @@ class MPS:
 
     @property
     def total_charge(self):
+        if is_su2(self._T[-1]):
+            leg = self._T[-1].get_leg("vR")
+            return int(leg.jj[0]) if leg.block_number == 1 else None
         leg = self._T[-1].get_leg("vR")
         if leg.ind_len != 1:
             return None
@@ -280,6 +286,10 @@ class MPS:
     # contractions
     # ------------------------------------------------------------------
     def _boundary_L(self, other: "MPS" = None) -> SymTensor:
+        if is_su2(self._T[0]):
+            o = self if other is None else other
+            return _su2.unit_boundary([self._T[0].get_leg("vL"), o._T[0].get_leg("vL").conj()],
+                                      ["a*", "a"])
         other = self if other is None else other
         legb = self._T[0].get_leg("vL")
         legk = other._T[0].get_leg("vL")
@@ -372,6 +382,8 @@ class MPS:
 
 
 def _direct_sum(t1: SymTensor, t2: SymTensor, first: bool, last: bool) -> SymTensor:
+    if is_su2(t1):
+        return _su2.direct_sum(t1, t2, first, last, ("vL", "vR"))
     """Block-diagonal sum on the virtual legs of two MPS tensors."""
     legp = t1.get_leg("p")
     l1L, l1R = t1.get_leg("vL"), t1.get_leg("vR")
@@ -409,3 +421,19 @@ def _direct_sum(t1: SymTensor, t2: SymTensor, first: bool, last: bool) -> SymTen
                 merged[key] = blk
         blocks, qdata = list(merged.values()), list(merged.keys())
     return res._set_blocks(blocks, qdata)
+
+
+# ======================================================================
+# SU(2) helpers
+# ======================================================================
+def _is_su2_site(site) -> bool:
+    from .su2_site import is_su2_site
+    return is_su2_site(site)
+
+
+def _su2_product_state(cls, sites, vectors) -> "MPS":
+    """Bond-dimension-one MPS of spin-0 site states (each vector in one irrep)."""
+    tensors = [_su2.product_state_tensor(s.leg, v) for s, v in zip(sites, vectors)]
+    psi = cls(sites, tensors, center=0)
+    psi.canonical_form()
+    return psi

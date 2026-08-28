@@ -215,7 +215,7 @@ class ThermalDDMRG:
         betas = sorted(float(b) for b in np.atleast_1d(betas))
         if method == "auto":
             nn = self.model.is_nearest_neighbour
-            method = "tebd" if nn else "tdvp"
+            method = "tebd" if (nn and not _is_su2_site(self.pm.sites[0])) else "tdvp"
             if self.verbose:
                 why = ("all terms are nearest-neighbour" if nn else
                        f"terms reach {self.model.max_term_range} sites along the "
@@ -360,7 +360,9 @@ class ThermalDDMRG:
         st = self.thermal_state(beta)
 
         cfg = dict(chi_max=chi_max, cutoff=cutoff, solver=solver, mixer_alpha=mixer_alpha)
-        Lm, L2 = self.pm.L_mpo, self.L2
+        # L^2 is only the variational solver's operator; the Krylov route never
+        # touches it, and on a 2D lattice (or with SU(2) bonds) it is expensive
+        Lm, L2 = self.pm.L_mpo, (self.L2 if solver == "ddmrg" else None)
 
         if verbose:
             print(f"[ddmrg-ft] beta={beta}, eta={eta}, {len(omegas)} frequencies, "
@@ -428,3 +430,8 @@ def finite_temperature_spectral_function(model, beta: float, omegas, eta: float,
                         coeffs=coeffs, chi_max=chi_cv, cutoff=max(cutoff, 1e-11),
                         solver=solver, n_sweeps=n_sweeps, n_jobs=n_jobs,
                         chi_source=chi_thermal, verbose=verbose)
+
+
+def _is_su2_site(site) -> bool:
+    from ..mps.su2_site import is_su2_site
+    return is_su2_site(site)

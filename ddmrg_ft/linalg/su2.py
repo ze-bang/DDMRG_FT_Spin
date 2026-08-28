@@ -869,17 +869,19 @@ class SU2Tensor:
         if qconj is None:
             qconj = [1] * len(groups)
         res = self
-        # process groups one at a time; positions shift as legs disappear
-        for gi, (g, qc) in enumerate(zip(groups, qconj)):
+        # process groups one at a time; every later group's positions shift
+        # down by the number of legs the earlier fusion removed below them
+        pending = [list(g) for g in groups]
+        for gi in range(len(pending)):
+            g = tuple(pending[gi])
+            qc = qconj[gi]
             pipe = (pipes[gi] if pipes is not None else
                     make_su2_pipe([res.legs[a] for a in g], qconj=qc))
             res = res._combine_one(g, pipe)
-            # shift remaining groups' positions
             removed = sorted(g)[1:]
-            new_groups = []
-            for h in groups[gi + 1:]:
-                new_groups.append(tuple(a - sum(1 for x in removed if x < a) for a in h))
-            groups = groups[:gi + 1] + new_groups
+            for h in pending[gi + 1:]:
+                for k, a in enumerate(h):
+                    h[k] = a - sum(1 for x in removed if x < a)
         if new_labels is not None:
             res.labels = list(new_labels)
         return res
@@ -994,11 +996,20 @@ class SU2Tensor:
         # new legs: sub-legs (native directions) at position a
         new_legs, new_labels = [], []
         pos_map = {}
+        # restore the sub-leg labels from a "(a.b.c)" pipe label, as the
+        # abelian code does; anything else gives unlabelled sub-legs
+        lbl = self.labels[a]
+        if isinstance(lbl, str) and lbl.startswith("(") and lbl.endswith(")"):
+            parts = lbl[1:-1].split(".")
+            sub_labels = [None if p == "None" else p for p in parts] if len(parts) == k \
+                else [None] * k
+        else:
+            sub_labels = [None] * k
         for x in range(r):
             if x == a:
                 pos_map["sub"] = len(new_legs)
                 new_legs.extend(pipe.legs)
-                new_labels.extend([None] * k)
+                new_labels.extend(sub_labels)
             else:
                 pos_map[x] = len(new_legs)
                 new_legs.append(self.legs[x])
@@ -1419,9 +1430,20 @@ def diag(s, leg: SU2Leg, dtype=np.float64, labels=None) -> SU2Tensor:
 # flat vector space over every allowed block
 # ======================================================================
 class SU2FlatSpace:
-    """Fixed enumeration of every allowed block of a tensor shape+form."""
+    r"""Fixed enumeration of every allowed block of a tensor shape+form.
 
-    __slots__ = ("legs", "form", "labels", "keys", "shapes", "offsets", "size", "_index")
+    **The flat vector is weighted.**  The Krylov kernels take their inner
+    products on the flat data with a plain ``vdot``, and Lanczos is only
+    correct for an operator that is Hermitian with respect to *that* product.
+    The physical inner product of reduced tensors carries :math:`(2J+1)` per
+    block, so each block is scaled by :math:`\sqrt{2J+1}` on the way out and
+    unscaled on the way back.  Then ``vdot`` on flat vectors *is* the physical
+    inner product, ``norm(to_flat(t)) == t.norm()``, and the flat matvec is a
+    similarity transform of the true one -- Hermitian iff the true one is.
+    """
+
+    __slots__ = ("legs", "form", "labels", "keys", "shapes", "offsets", "size",
+                 "_index", "_w")
 
     def __init__(self, legs, form: Form, labels=None):
         self.legs = list(legs)
@@ -1436,6 +1458,7 @@ class SU2FlatSpace:
             off += int(np.prod(shape))
         self.keys, self.shapes, self.offsets, self.size = keys, shapes, offsets, off
         self._index = {k: i for i, k in enumerate(keys)}
+        self._w = {k: math.sqrt(k[-1] + 1.0) for k in keys}
 
     @classmethod
     def of(cls, t: SU2Tensor) -> "SU2FlatSpace":
@@ -1452,12 +1475,131 @@ class SU2FlatSpace:
             if j is None:                                   # pragma: no cover
                 raise KeyError("block outside the flat space")
             o = self.offsets[j]
-            out[o:o + blk.size] = blk.reshape(-1)
+            out[o:o + blk.size] = blk.reshape(-1) * self._w[key]
         return out
 
     def from_flat(self, flat: np.ndarray) -> SU2Tensor:
         res = SU2Tensor(self.legs, flat.dtype, self.labels, self.form)
         for key, sh, o in zip(self.keys, self.shapes, self.offsets):
             n = int(np.prod(sh))
-            res.blocks[key] = np.ascontiguousarray(flat[o:o + n]).reshape(sh)
+            res.blocks[key] = (np.ascontiguousarray(flat[o:o + n]) / self._w[key]).reshape(sh)
         return res
+
+
+# ======================================================================
+# helpers the MPS / MPO layer needs
+# ======================================================================
+def concat_legs(la: SU2Leg, lb: SU2Leg) -> SU2Leg:
+    """Direct sum of two legs: irreps merged, degeneracies added."""
+    if la.qconj != lb.qconj:
+        raise ValueError("concat_legs: qconj differ")
+    jj = sorted(set(la.jj.tolist()) | set(lb.jj.tolist()))
+    degs = [(la.deg(j) if la.has(j) else 0) + (lb.deg(j) if lb.has(j) else 0) for j in jj]
+    return SU2Leg(jj, degs, la.qconj)
+
+
+def direct_sum(t1: SU2Tensor, t2: SU2Tensor, first: bool, last: bool,
+               vlabels=("vL", "vR")) -> SU2Tensor:
+    """Block-diagonal sum on the two virtual legs (``vL``/``vR`` or ``wL``/``wR``).
+
+    Within an irrep of a virtual leg, ``t1``'s multiplets come first, then
+    ``t2``'s.  With ``first`` (``last``) the left (right) legs are shared and
+    the blocks are summed instead of stacked.
+    """
+    lL, lR = vlabels
+    aL, aR = t1.get_leg_index(lL), t1.get_leg_index(lR)
+    legs = list(t1.legs)
+    l1L, l1R, l2L, l2R = t1.legs[aL], t1.legs[aR], t2.legs[aL], t2.legs[aR]
+    legL = l1L if first else concat_legs(l1L, l2L)
+    legR = l1R if last else concat_legs(l1R, l2R)
+    legs[aL], legs[aR] = legL, legR
+    form = t1.form
+    t2 = t2.to_form(form)
+    res = SU2Tensor(legs, np.result_type(t1.dtype, t2.dtype), t1.labels, form)
+    r = t1.rank
+
+    def place(t, offL_leg, offR_leg, is_second):
+        for key, blk in t.blocks.items():
+            shape = list(blk.shape)
+            jL, jR = key[aL], key[aR]
+            shape[aL] = legL.deg(jL)
+            shape[aR] = legR.deg(jR)
+            dest = res.blocks.get(key)
+            if dest is None:
+                dest = np.zeros(shape, dtype=res.dtype)
+                res.blocks[key] = dest
+            sl = [slice(None)] * r
+            oL = (offL_leg.deg(jL) if offL_leg.has(jL) else 0) if (is_second and not first) else 0
+            oR = (offR_leg.deg(jR) if offR_leg.has(jR) else 0) if (is_second and not last) else 0
+            sl[aL] = slice(oL, oL + blk.shape[aL])
+            sl[aR] = slice(oR, oR + blk.shape[aR])
+            dest[tuple(sl)] += blk
+
+    place(t1, l1L, l1R, False)
+    place(t2, l1L, l1R, True)
+    return res
+
+
+def unit_boundary(legs, labels) -> SU2Tensor:
+    r"""The invariant boundary tensor on dimension-one (per multiplet) legs.
+
+    The abelian code uses an array of ones; for SU(2) a leg can carry a
+    non-trivial irrep (an MPS with total spin 1 has ``vR`` = spin 1) and the
+    invariant is the identity pairing between the two legs that share it, with
+    the remaining leg trivial.  Contracting a state with itself through this
+    boundary sums over the multiplet, which is the convention used throughout.
+    """
+    legs = list(legs)
+    full = [l.full_dim for l in legs]
+    nontriv = [i for i, l in enumerate(legs) if not (l.block_number == 1 and l.jj[0] == 0)]
+    dense = np.zeros(full)
+    if len(nontriv) == 0:
+        dense[...] = 1.0
+    elif len(nontriv) == 2:
+        i, k = nontriv
+        if not np.array_equal(legs[i].jj, legs[k].jj):
+            raise ValueError("unit_boundary: the two non-trivial legs carry different irreps")
+        n = full[i]
+        idx = [0] * len(legs)
+        for m in range(n):
+            idx[i] = m
+            idx[k] = m
+            dense[tuple(idx)] = 1.0
+    else:
+        raise ValueError("unit_boundary: expected zero or two non-trivial legs")
+    t = SU2Tensor.from_ndarray(dense, legs, labels=labels)
+    if t.projection_loss(dense) > 1e-10:
+        raise RuntimeError("unit_boundary: the identity pairing is not invariant?!")
+    return t
+
+
+def product_state_tensor(leg_p: SU2Leg, vector, qconj_out: int = -1) -> SU2Tensor:
+    """Rank-3 ``[vL, p, vR]`` tensor of a product state living in one irrep."""
+    v = np.asarray(vector, dtype=float).reshape(-1)
+    if v.shape[0] != leg_p.full_dim:
+        raise ValueError("product_state_tensor: vector length must be the full site dimension")
+    offs = leg_p.full_offsets()
+    nz = np.nonzero(np.abs(v) > 1e-12)[0]
+    blocks = {int(np.searchsorted(offs, i, side="right") - 1) for i in nz}
+    if len(blocks) != 1:
+        raise ValueError("product state must lie in a single irrep")
+    b = blocks.pop()
+    jj = int(leg_p.jj[b])
+    if leg_p.degs[b] != 1 and jj != 0:
+        # a general vector inside a degenerate irrep would need an intermediate label
+        raise ValueError("product_state_tensor: irrep with degeneracy > 1 not supported")
+    legL = SU2Leg.from_trivial(1, +1)
+    legR = SU2Leg([jj], [1], qconj_out)
+    dense = np.zeros((1, leg_p.full_dim, jj + 1))
+    # the vector is one multiplet: dense[0, offs[b] + m, m] = v[offs[b] + m] / <norm>
+    # only valid when the multiplet's components are the vector itself; for a
+    # spin-0 irrep this is just the number
+    if jj == 0:
+        dense[0, offs[b]:offs[b] + 1, 0] = v[offs[b]:offs[b] + 1]
+    else:
+        raise ValueError("product_state_tensor: only spin-0 site states are product states "
+                         "with a trivial bond; higher irreps need a charged bond")
+    t = SU2Tensor.from_ndarray(dense, [legL, leg_p, legR], labels=["vL", "p", "vR"])
+    if t.projection_loss(dense) > 1e-12:
+        raise RuntimeError("product_state_tensor: projection lost weight")
+    return t

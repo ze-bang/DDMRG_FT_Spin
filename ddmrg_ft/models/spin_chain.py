@@ -172,12 +172,19 @@ class SpinChain:
     @property
     def H(self) -> MPO:
         if self._H is None:
+            from ..mps.su2_site import SU2MPOGraph, is_su2_site
+            if is_su2_site(self.sites[0]):
+                self._H = SU2MPOGraph.from_terms(self.sites, self.terms, name=self.name or "H")
+                return self._H
             self._H = MPOGraph.from_terms(self.sites, self.terms,
                                           jw_string=self.jw_string,
                                           name=self.name or "H")
         return self._H
 
     def purify(self, mode: str = "diff") -> PurifiedModel:
+        from ..mps.su2_site import SU2PurifiedModel, is_su2_site
+        if is_su2_site(self.sites[0]):
+            return SU2PurifiedModel(self, mode)
         return PurifiedModel(self, mode)
 
     def dense_H(self) -> np.ndarray:
@@ -220,6 +227,10 @@ class SpinChain:
 # concrete models
 # ======================================================================
 def _neighbour_terms(pairs, Jxy, Jz, spin_labels=("Sz", "Sp", "Sm")):
+    if spin_labels == "SU2":
+        if abs(Jxy - Jz) > 1e-14:
+            raise ValueError("SU(2) needs Jxy == Jz (Heisenberg)")
+        return [(Jz, [(min(i, j), "S"), (max(i, j), "S")]) for i, j in pairs if Jz != 0]
     Sz, Sp, Sm = spin_labels
     terms = []
     for i, j in pairs:
@@ -235,10 +246,11 @@ def _neighbour_terms(pairs, Jxy, Jz, spin_labels=("Sz", "Sp", "Sm")):
 def XXZChain(L: int, Jxy: float = 1.0, Jz: float = 1.0, hz: float = 0.0,
              boundary: str = "open", conserve: str = "Sz") -> SpinChain:
     """:math:`\\sum_i J_{xy}(S^x S^x + S^y S^y) + J_z S^z S^z - h_z \\sum_i S^z_i`."""
-    site = SpinHalfSite(conserve)
+    site = _site_for(conserve)
     sites = [site] * L
     chain = SpinChain(L, sites, [], boundary, name=f"XXZ(Jxy={Jxy},Jz={Jz},hz={hz})")
-    terms = _neighbour_terms(chain.bond_pairs(), Jxy, Jz)
+    terms = _neighbour_terms(chain.bond_pairs(), Jxy, Jz,
+                             "SU2" if conserve == "SU2" else ("Sz", "Sp", "Sm"))
     if hz != 0:
         terms += [(-hz, [(i, "Sz")]) for i in range(L)]
     chain.terms = terms
@@ -331,3 +343,11 @@ def SpinlessFermionChain(L: int, t: float = 1.0, V: float = 0.0, mu: float = 0.0
 #: sites" -- 2D lattice models use it too, via
 #: :class:`~ddmrg_ft.models.lattice_models.LatticeSpinModel`.
 SpinModel = SpinChain
+
+
+def _site_for(conserve):
+    """``SpinHalfSite(conserve)``, or the SU(2) site for ``conserve == 'SU2'``."""
+    if conserve == "SU2":
+        from ..mps.su2_site import SU2SpinHalfSite
+        return SU2SpinHalfSite()
+    return SpinHalfSite(conserve)

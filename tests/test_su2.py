@@ -246,6 +246,19 @@ def test_combine_split_round_trip(group, qc):
     assert np.allclose(s.to_ndarray(), t.to_ndarray(), atol=1e-11)
 
 
+def test_combine_two_groups_round_trip():
+    """The split_two_site pattern: fuse (vL,p0) and (p1,vR) at once."""
+    t = rand_tensor([L1(1), P(1), P(1), L1(-1)], ["vL", "p0", "p1", "vR"])
+    m = t.combine_legs([["vL", "p0"], ["p1", "vR"]])
+    assert m.rank == 2
+    U, S, V, err, rn = svd(m)
+    assert err < 1e-13
+    Vs = V.copy()
+    Vs.iscale_axis(S, 0)
+    back = tensordot(U, Vs, (["vR"], ["vL"])).split_legs()
+    assert np.allclose(back.to_ndarray(), t.to_ndarray(), atol=1e-10)
+
+
 def test_combine_then_contract_equals_direct():
     a = rand_tensor([L1(1), P(1), L1(-1)], ["vL", "p", "vR"])
     b = rand_tensor([L1(-1), P(-1), L2(-1)], ["vL", "p*", "x"])
