@@ -633,6 +633,99 @@ def squeeze_leg(t: SymTensor, pos: int = 0) -> SymTensor:
     return res._set_blocks(blocks, qdata)
 
 
+def _bunch_tensor(a: SymTensor) -> SymTensor:
+    """Return ``a`` with every leg sorted and bunched.
+
+    Block-wise decompositions (:func:`svd`, :func:`qr`) treat each stored
+    sector independently, which is only correct when equal charges share ONE
+    sector per leg.  An MPO application builds bond legs by fusion, which can
+    leave the same charge split across many sectors -- and a QR/SVD on such a
+    leg returns rows that are orthonormal *within* each sector but not across
+    sectors carrying the same charge.  The state it produces is still correct;
+    the claim that it is canonical is not.  Measured consequence: after the
+    Taylor warm-up, ``canonical_form`` left the last site with an isometry
+    residual of 1.0, the zero-site effective Hamiltonian had spectrum
+    [-45, +88] on a Hamiltonian bounded by 2.6 (H0 = P^dag H P held to 1e-15,
+    but P was no isometry), and single-site TDVP's unbounded backward step
+    amplified exactly those directions -- the long-standing "1TDVP diverges on
+    long-range MPOs" defect.  Two-site TDVP was immune only because its
+    theta-SVD rebuilds every bond leg through (bunched) pipes.
+
+    Blocks that land in the same bunched sector are assembled into one dense
+    block, zero-filled where a sub-block was absent.
+    """
+    maps, legs2, changed = [], [], False
+    for leg in a.legs:
+        if leg.is_sorted() and leg.is_bunched():
+            legs2.append(leg)
+            maps.append(None)
+            continue
+        changed = True
+        perm, sorted_leg = leg.sort(bunch=False)
+        keep, bleg = sorted_leg.bunch()
+        inv = np.empty(len(perm), dtype=np.intp)
+        inv[perm] = np.arange(len(perm))
+        bidx = np.searchsorted(keep, np.arange(sorted_leg.block_number),
+                               side="right") - 1
+        off = np.asarray(sorted_leg.slices[:-1]) - np.asarray(bleg.slices)[bidx]
+        maps.append((perm, inv, bidx, off))
+        legs2.append(bleg)
+    if not changed:
+        return a, None
+    res = SymTensor(legs2, a.dtype, a.qtotal, list(a.labels))
+    acc: dict = {}
+    for blk, qi in zip(a._blocks, a._qdata):
+        key, place = [], []
+        for ax, mp in enumerate(maps):
+            q = int(qi[ax])
+            if mp is None:
+                key.append(q)
+                place.append((0, blk.shape[ax]))
+            else:
+                perm, inv, bidx, off = mp
+                s = int(inv[q])
+                key.append(int(bidx[s]))
+                place.append((int(off[s]), blk.shape[ax]))
+        key = tuple(key)
+        tgt = acc.get(key)
+        if tgt is None:
+            shape = tuple(int(l.block_sizes[k]) for l, k in zip(legs2, key))
+            tgt = acc[key] = np.zeros(shape, dtype=a.dtype)
+        tgt[tuple(slice(o, o + n) for o, n in place)] += blk
+    return res._set_blocks(list(acc.values()), list(acc.keys())), maps
+
+
+def _scatter_axis(t: SymTensor, axis: int, orig_leg, mp) -> SymTensor:
+    """Undo the sort+bunch on one leg of ``t``: re-express its blocks on the
+    ORIGINAL (unsorted, possibly duplicated) leg, so that decomposition
+    results stay contractible with neighbouring tensors that still carry that
+    leg.  The inner (newly created) legs of svd/qr are untouched."""
+    perm, inv, bidx, off = mp
+    by_b: dict = {}
+    for s in range(len(perm)):
+        by_b.setdefault(int(bidx[s]), []).append(s)
+    sizes = orig_leg.block_sizes
+    blocks, qdata = [], []
+    for blk, qi in zip(t._blocks, t._qdata):
+        for s in by_b.get(int(qi[axis]), ()):
+            o = int(off[s])
+            orig_q = int(perm[s])
+            n = int(sizes[orig_q])
+            sl = [slice(None)] * t.rank
+            sl[axis] = slice(o, o + n)
+            sub = blk[tuple(sl)]
+            if not np.any(sub):
+                continue
+            qq = list(int(x) for x in qi)
+            qq[axis] = orig_q
+            blocks.append(np.ascontiguousarray(sub))
+            qdata.append(tuple(qq))
+    legs = list(t.legs)
+    legs[axis] = orig_leg
+    res = SymTensor(legs, t.dtype, t.qtotal, list(t.labels))
+    return res._set_blocks(blocks, qdata)
+
+
 def svd(a: SymTensor, cutoff: float = 0.0, chi_max: int | None = None,
         svd_min: float = 0.0, inner_labels=("vR", "vL"), normalize_to: float | None = None):
     """Block-wise SVD of a rank-2 ``SymTensor``.
@@ -649,6 +742,10 @@ def svd(a: SymTensor, cutoff: float = 0.0, chi_max: int | None = None,
     """
     if a.rank != 2:
         raise ValueError("svd expects a rank-2 SymTensor (combine_legs first)")
+    # per-sector SVD is wrong on duplicated charges: decompose the bunched
+    # form, then scatter the outer legs back so callers can still contract
+    orig_legs = list(a.legs)
+    a, _maps = _bunch_tensor(a)
     Us, Ss, Vs, qis = [], [], [], []
     for blk, qi in zip(a._blocks, a._qdata):
         try:
@@ -696,6 +793,11 @@ def svd(a: SymTensor, cutoff: float = 0.0, chi_max: int | None = None,
     renorm = float(np.sqrt(kept_sq))
     if normalize_to is not None and renorm > 0:
         S = S * (normalize_to / renorm)
+    if _maps is not None:
+        if _maps[0] is not None:
+            U = _scatter_axis(U, 0, orig_legs[0], _maps[0])
+        if _maps[1] is not None:
+            V = _scatter_axis(V, 1, orig_legs[1], _maps[1])
     return U, S, V, err, renorm
 
 
@@ -731,6 +833,9 @@ def qr(a: SymTensor, mode: str = "reduced", inner_labels=("vR", "vL"), pos_diag_
     """Block-wise QR of a rank-2 ``SymTensor``."""
     if a.rank != 2:
         raise ValueError("qr expects a rank-2 SymTensor")
+    # per-sector QR is wrong on duplicated charges (see svd)
+    orig_legs = list(a.legs)
+    a, _maps = _bunch_tensor(a)
     new_charges, new_degs, bq, br, qdq, qdr = [], [], [], [], [], []
     k_new = 0
     for blk, qi in zip(a._blocks, a._qdata):
@@ -758,6 +863,11 @@ def qr(a: SymTensor, mode: str = "reduced", inner_labels=("vR", "vL"), pos_diag_
     Q._set_blocks(bq, qdq)
     R = SymTensor([leg_new.conj(), a.legs[1]], a.dtype, a.qtotal, [inner_labels[1], a.labels[1]])
     R._set_blocks(br, qdr)
+    if _maps is not None:
+        if _maps[0] is not None:
+            Q = _scatter_axis(Q, 0, orig_legs[0], _maps[0])
+        if _maps[1] is not None:
+            R = _scatter_axis(R, 1, orig_legs[1], _maps[1])
     return Q, R
 
 

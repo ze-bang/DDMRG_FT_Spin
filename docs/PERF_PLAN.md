@@ -55,3 +55,42 @@ cheaper sweep for every at-cap rung of every ladder.
 4. D4 fix from the isolation output; un-xfail.
 5. D2 timed A/B on one production spectrum.
 6. D3 design note + prototype only if the profile says GEMM-bound.
+
+## D4 findings so far (2026-08-31)
+
+* Static zero-site environments are EXACT: e0(env) = e0(dense LP.RP) =
+  e0(P^dag H P) to 1e-16 at every bond, spec(H0) inside spec(H), isometries
+  1e-15, on both nn-chain and 3x2 triangular. The old "-0.1996 at the first
+  bond" measurement dropped C after splitting (state corruption confound);
+  with C absorbed the identity holds everywhere.
+* Live instrumented run (2-site opening to tau=0.2, then one_site to beta=1,
+  3x2 triangular, chi 61): converges smoothly, env cache diffs identically 0.
+* Suite: the nn-chain ladder xfail now XPASSes; the triangular LADDER path
+  still overflows. So the defect is not in _tdvp1_half_sweep or the
+  environments; it is in how ThermalLadder drives it (one_site engaged
+  straight after the Taylor warm-up, no two-site phase). Next: replicate the
+  ladder config in the instrumented script.
+
+## D4 ROOT CAUSE (2026-08-31)
+
+Duplicated charge sectors. MPO application fuses bond legs and can leave the
+SAME charge split across many sectors (warm-up's last-site vL: 8 sectors of
+q=+2, 9 of q=0, 8 of q=-2). Block-wise QR/SVD orthonormalises each sector
+independently, so rows in different sectors with equal charge are never
+orthogonalised: canonical_form returns a valid but NON-canonical state while
+claiming otherwise. Proof chain: energies exact; H0 = P^dag H P to 1e-15 yet
+spec(H0) = [-45,+88] on ||H|| <= 2.6 => P not isometric; site-5 residual 1.0;
+leg dump shows the duplicated sectors. 2-site TDVP immune (theta-SVD rebuilds
+bond legs through bunched pipes); 1TDVP's unbounded backward step amplifies
+the non-orthogonal directions geometrically in bond index -- the observed
+divergence, historic numbers (-0.1996, -433) reproduced exactly.
+
+Fix: svd()/qr() bunch (sort+merge) their input legs before decomposing and
+scatter the OUTER legs back to the original basis afterwards, so results stay
+contractible with neighbours (first attempt without scatter-back broke 4
+tests on leg-structure mismatch). Regression: tests/test_leg_bunching.py
+pins isometry on the exact duplicated-leg structure + the end-to-end warm-up
+state. Suite + instrumented run in verification. Un-xfail after green.
+Note: _eig_truncate (DDMRG density-matrix targeting) has the same per-sector
+assumption on its diagonal blocks; its rho legs come from bunched pipes so it
+is safe today, but it should assert bunchedness.
