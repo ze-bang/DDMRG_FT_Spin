@@ -61,7 +61,8 @@ from ..mps.mpo import (MPO, MPOEnvironment, OverlapEnvironment, TwoSiteEffH,
                        identity_mpo, mpo_add, mpo_multiply, split_two_site)
 from ..mps.mps import MPS
 from .dmrg import two_site_theta
-from .krylov import (conjugate_gradient, lanczos_correction_vector_flat)
+from .krylov import (LanczosResult, conjugate_gradient,
+                     lanczos_correction_vector_flat)
 
 __all__ = ["DDMRGSolver", "streaming_mpo_expectation", "correction_vector"]
 
@@ -458,10 +459,34 @@ class DDMRGSolver:
                     else:
                         heff = TwoSiteEffH(Lenv, i)
                         tol_loc = max(self.krylov_tol, 1e-3 * 10.0 ** (-2 * sweep))
-                        theta, kinfo = lanczos_correction_vector_flat(
-                            heff.matvec, b, self.omega, self.eta,
-                            n_max=self.krylov_dim, tol=tol_loc)
-                        kry_iters += kinfo.n_iter
+                        # Residual correction around the block already stored:
+                        # after the first sweep (and with frequency
+                        # continuation) the current theta is close, so solving
+                        # (w+i eta-L) d = b - (w+i eta-L) theta0 needs a far
+                        # smaller Krylov space than restarting from b -- the
+                        # measured reason "the Lanczos never converges within
+                        # krylov_dim" is that it always restarted from scratch.
+                        # Costs one extra matvec; identical fixed point.
+                        theta0 = two_site_theta(C, i)
+                        z = self.omega + 1j * self.eta
+                        r = b - (z * theta0 - heff.matvec(theta0))
+                        rn, bn = r.norm(), b.norm()
+                        if rn < 1e-300:
+                            theta, kinfo = theta0, LanczosResult(n_iter=0,
+                                                                 residual=0.0)
+                        elif rn > 2.0 * bn:
+                            # guess worse than nothing (fresh block after a
+                            # truncation shock): fall back to the cold start
+                            theta, kinfo = lanczos_correction_vector_flat(
+                                heff.matvec, b, self.omega, self.eta,
+                                n_max=self.krylov_dim, tol=tol_loc)
+                        else:
+                            d, kinfo = lanczos_correction_vector_flat(
+                                heff.matvec, r, self.omega, self.eta,
+                                n_max=self.krylov_dim,
+                                tol=tol_loc * bn / rn)
+                            theta = theta0 + d
+                        kry_iters += kinfo.n_iter + 1
                     C.norm = 1.0
                     extra = [b] if (self.mixer is not None and self.mixer.active) else []
                     alpha = self.mixer.alpha if self.mixer is not None else 0.0
