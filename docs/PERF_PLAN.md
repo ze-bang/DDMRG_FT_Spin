@@ -106,3 +106,72 @@ normalise point (taylor's MPS.add parked a factor in psi.norm); the last
 xfail removed; FULL SUITE PASSES WITH ZERO XFAILS. Single-site TDVP is now
 correct on long-range MPOs. Remaining payoff task: A/B step time + rung
 observables with one_site_after=3 on a production 6x6 ladder.
+
+## D1 profile + implementation (2026-08-31)
+
+Profiled (6x6 chi=512 beta=2 spectral solve, 16621 s): tensordot BODY 68%
+(11249 s tottime, 108932 calls), combine_legs 15%, split_legs 8%; np.dot
+6.5 s and LAPACK svd 208 s -- the GEMMs are noise, the per-block Python is
+everything (400M reshape, 150M ascontiguousarray calls). Thermal arm: same
+shape (38% + 20%).
+
+Implemented: a planned tensordot (symtensor.py) -- per (legs, axes,
+block-layout) signature, precompute flat gather maps for both operands
+(reusing _combine_plan), the per-contracted-charge GEMM pair list, and the
+output flat scatter (reusing _split_plan). Replay = 2 concats + 2 fancy
+gathers + one GEMM per charge sector + 1 gather; zero per-block Python.
+Falls back to the legacy path when plans exceed the memory budget or the
+one-block-per-sector assumption fails; DDMRG_FT_TDOT_PLAN=0 disables.
+Verification in flight: full suite + A/B matvec benchmark (chi 256/512,
+plan off/on).
+
+## D4 payoff MEASURED (2026-08-31): 3.1x on a production ladder
+
+6x6 cylinder, U(1), chi=512, J2=0.10, identical config, isolated scratch:
+
+| arm | to beta=8 | mean step | late (at-cap) step | E/N(beta=8) |
+|---|---|---|---|---|
+| two-site (19981273) | 34396 s | 464 s | 559 s | -0.4853314 |
+| one-site after 3 (19981274) | 11161 s | 136 s | 162 s | -0.4848720 |
+
+3.08x wall, 3.45x on the at-cap steps that dominate the cold tail. Energy
+differs by 0.09% at beta=8 (0.49% at beta=4): 1TDVP cannot change the bond
+dimension, so it is frozen in the subspace it entered with. Acceptance is
+NOT the energy but S(K), S(M2) and their ratio against the chi=512->1024
+gap (5.2% at T=0.25, 10.5% at T=0.125) -- scripts/ab_compare.py, running.
+
+## D1 first attempt OOM-KILLED, fixed
+
+clear_plan_caches() cleared _COMBINE_CACHE and _SPLIT_CACHE but not the new
+_TDOT_CACHE, whose entries hold references to the same flat index maps -- so
+nothing was ever freed while TDVP minted a new signature every step. A
+chi=512 arm grew past 24 GB and was OOM-killed (the suite passed throughout:
+short tests never accumulate). Fixed: all three caches clear together, and
+the benchmark now reports peak RSS + cache occupancy so this cannot recur
+silently. Re-measuring.
+
+## D1 MEASURED (2026-08-31): 1.35x matvec, 1.60x TDVP step, exact
+
+6x6 cylinder chi=256, one process, plan off then on:
+
+| arm | matvec | 2 tdvp2 steps | peak RSS | plans (c/s/t) |
+|---|---|---|---|---|
+| plan OFF | 1008.8 ms | 725.7 s | 2.61 GB | 81/58/0 |
+| plan ON | 745.7 ms | 453.4 s | 2.61 GB | 79/57/48 (354 MB) |
+
+Agreement with the legacy path: 0.00e+00 (bit-exact, as it must be -- the
+plan is an index program for the same contraction). Memory flat, cache
+bounded. Remaining headroom: the biggest intermediates (LP.theta ~ chi^2 D d^2
+elements) exceed _FLAT_PLAN_MAX_ELEMENTS and still take the legacy path;
+planning those needs a fused whole-matvec program, a larger project.
+
+## D3 VERDICT (2026-08-31): a GPU lane is not the next lever -- measured
+
+In the profiled production solve the actual floating-point work is
+np.dot 6.5 s and LAPACK svd 208 s out of 16621 s -- 1.3%. Even an infinitely
+fast device leaves >98% of the wall clock untouched, because the cost is
+per-block Python bookkeeping. D1's planning is the correct first move (and is
+also the prerequisite for any device port: replay is 2 gathers + one GEMM per
+sector + 1 scatter, which IS offloadable, whereas the legacy path is not).
+Recommendation: extend planning coverage (fused matvec program) before
+spending on cupy. Not implemented; this is a measurement, not an opinion.

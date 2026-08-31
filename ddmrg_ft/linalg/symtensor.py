@@ -18,6 +18,7 @@ The public surface deliberately mirrors ``numpy``: :func:`tensordot`,
 from __future__ import annotations
 
 import itertools
+import os
 from typing import Sequence
 
 import numpy as np
@@ -560,6 +561,23 @@ def tensordot(a: SymTensor, b: SymTensor, axes=2) -> SymTensor:
     pipe_a_cont = make_pipe([a.legs[i] for i in ax_a], qconj=+1)
     pipe_b_cont = make_pipe([b.legs[j] for j in ax_b], qconj=-1)
 
+    # ------------------------------------------------------------------
+    # planned fast path: the same contraction structure repeats thousands of
+    # times per sweep (profiled: tensordot's per-call bookkeeping was 68% of a
+    # production spectral solve while the GEMMs were 0.04%).  Precompute every
+    # index map once per (legs, axes, block-layout) signature and replay with
+    # two flat gathers, one GEMM per charge sector, and one flat scatter.
+    plan = _tensordot_plan(a, b, ax_a, ax_b, keep_a, keep_b,
+                           pipe_a_cont, pipe_b_cont)
+    if plan is not None:
+        res = _tensordot_replay(plan, a, b, dtype)
+        res.labels = [a.labels[i] for i in keep_a] + [b.labels[j] for j in keep_b]
+        if squeeze_b:
+            res = squeeze_leg(res, res.rank - 1)
+        if squeeze_a:
+            res = squeeze_leg(res, 0)
+        return res
+
     a2 = _to_matrix(a, keep_a, ax_a, col_pipe=pipe_a_cont)
     b2 = _to_matrix(b, ax_b, keep_b, row_pipe=pipe_b_cont)
 
@@ -591,6 +609,127 @@ def tensordot(a: SymTensor, b: SymTensor, axes=2) -> SymTensor:
     if squeeze_a:
         res = squeeze_leg(res, 0)
     return res
+
+
+class _TdotPlan:
+    __slots__ = ("a_flat", "a_total", "b_flat", "b_total", "pairs",
+                 "out_flat", "out_layout", "out_keys", "final_legs", "qtotal")
+
+
+_TDOT_CACHE: dict = {}
+_TDOT_FALLBACK = object()
+
+
+_TDOT_ENABLED = os.environ.get("DDMRG_FT_TDOT_PLAN", "1") != "0"
+
+
+def _tensordot_plan(a: SymTensor, b: SymTensor, ax_a, ax_b, keep_a, keep_b,
+                    pipe_a, pipe_b):
+    """Build (or fetch) the full contraction plan; None means use the slow path."""
+    if not _TDOT_ENABLED:
+        return None
+    key = (tuple(l.hash_key() for l in a.legs), tuple(l.hash_key() for l in b.legs),
+           tuple(ax_a), tuple(ax_b),
+           a._qdata.tobytes(), a._qdata.shape, a.qtotal.tobytes(),
+           b._qdata.tobytes(), b._qdata.shape, b.qtotal.tobytes())
+    plan = _TDOT_CACHE.get(key)
+    if plan is not None:
+        return None if plan is _TDOT_FALLBACK else plan
+    if len(_TDOT_CACHE) >= _PLAN_CACHE_MAX:
+        _TDOT_CACHE.clear()
+
+    def _bail():
+        _TDOT_CACHE[key] = _TDOT_FALLBACK
+        return None
+
+    rp_a = make_pipe([a.legs[i] for i in keep_a], qconj=+1)
+    cp_b = make_pipe([b.legs[j] for j in keep_b], qconj=+1)
+    try:
+        pa = _combine_plan(tuple(l.hash_key() for l in a.legs),
+                           (tuple(keep_a), tuple(ax_a)),
+                           (rp_a.hash_key(), pipe_a.hash_key()),
+                           a._qdata, a.legs, [rp_a, pipe_a], True)
+        pb = _combine_plan(tuple(l.hash_key() for l in b.legs),
+                           (tuple(ax_b), tuple(keep_b)),
+                           (pipe_b.hash_key(), cp_b.hash_key()),
+                           b._qdata, b.legs, [pipe_b, cp_b], True)
+    except Exception:
+        return _bail()
+    if pa.flat_idx is None or pb.flat_idx is None:
+        return _bail()
+
+    # match matrix blocks on the contracted (fused) sector; with a fixed
+    # qtotal the contracted charge determines the kept one, so each side has
+    # at most one block per contracted sector
+    a_by_c, b_by_c = {}, {}
+    for i, (r, c) in enumerate(pa.out_keys):
+        if c in a_by_c:
+            return _bail()
+        a_by_c[c] = (i, r)
+    for j, (c, k) in enumerate(pb.out_keys):
+        if c in b_by_c:
+            return _bail()
+        b_by_c[c] = (j, k)
+    pairs, res2_qdata = [], []
+    for c, (i, r) in a_by_c.items():
+        hit = b_by_c.get(c)
+        if hit is None:
+            continue
+        j, k = hit
+        oa, na, sha = pa.out_layout[i]
+        ob, nb, shb = pb.out_layout[j]
+        pairs.append((oa, na, sha, ob, nb, shb))
+        res2_qdata.append((r, k))
+    qtot = a.chinfo.make_valid(a.qtotal + b.qtotal)
+    if not pairs:
+        plan = _TdotPlan()
+        plan.a_flat, plan.a_total = pa.flat_idx, pa.total
+        plan.b_flat, plan.b_total = pb.flat_idx, pb.total
+        plan.pairs, plan.out_flat = [], None
+        plan.out_layout, plan.out_keys = [], []
+        plan.final_legs = [a.legs[i] for i in keep_a] + [b.legs[j] for j in keep_b]
+        plan.qtotal = qtot
+        _TDOT_CACHE[key] = plan
+        return plan
+    qd = np.array(res2_qdata, dtype=np.intp)
+    try:
+        sp = _split_plan((rp_a.hash_key(), cp_b.hash_key()), (0, 1),
+                         qd, [rp_a, cp_b])
+    except Exception:
+        return _bail()
+    if sp.flat_idx is None:
+        return _bail()
+    plan = _TdotPlan()
+    plan.a_flat, plan.a_total = pa.flat_idx, pa.total
+    plan.b_flat, plan.b_total = pb.flat_idx, pb.total
+    plan.pairs = pairs
+    plan.out_flat = sp.flat_idx
+    plan.out_layout = sp.out_layout
+    plan.out_keys = sp.out_keys
+    plan.final_legs = [a.legs[i] for i in keep_a] + [b.legs[j] for j in keep_b]
+    plan.qtotal = qtot
+    _plan_cache_admit(plan.a_flat.nbytes + plan.b_flat.nbytes
+                      + (plan.out_flat.nbytes if plan.out_flat is not None else 0))
+    _TDOT_CACHE[key] = plan
+    return plan
+
+
+def _tensordot_replay(plan: _TdotPlan, a: SymTensor, b: SymTensor, dtype) -> SymTensor:
+    res = SymTensor(plan.final_legs, dtype, plan.qtotal, None)
+    if not plan.pairs or not a._blocks or not b._blocks:
+        return res
+    bufA = np.zeros(plan.a_total, dtype=dtype)
+    bufA[plan.a_flat] = (a._blocks[0].reshape(-1) if len(a._blocks) == 1
+                         else np.concatenate([blk.reshape(-1) for blk in a._blocks]))
+    bufB = np.zeros(plan.b_total, dtype=dtype)
+    bufB[plan.b_flat] = (b._blocks[0].reshape(-1) if len(b._blocks) == 1
+                         else np.concatenate([blk.reshape(-1) for blk in b._blocks]))
+    ps = [(bufA[oa:oa + na].reshape(sha) @ bufB[ob:ob + nb].reshape(shb)).reshape(-1)
+          for oa, na, sha, ob, nb, shb in plan.pairs]
+    src = ps[0] if len(ps) == 1 else np.concatenate(ps)
+    out = src[plan.out_flat]
+    blocks = [out[o:o + n].reshape(sh) for o, n, sh in plan.out_layout]
+    return res._set_blocks(blocks, plan.out_keys)
 
 
 def _to_matrix(t: SymTensor, rows, cols, row_pipe=None, col_pipe=None) -> SymTensor:
@@ -979,7 +1118,7 @@ def _plan_cache_admit(nbytes: int) -> None:
 
 def plan_cache_stats() -> dict:
     return {"combine": len(_COMBINE_CACHE), "split": len(_SPLIT_CACHE),
-            "bytes": _plan_cache_bytes}
+            "tdot": len(_TDOT_CACHE), "bytes": _plan_cache_bytes}
 
 
 def _combine_plan(leg_keys, groups, pipe_keys, qdata, legs, pipes,
@@ -1138,10 +1277,18 @@ def _split_plan(leg_keys, axes, qdata, legs) -> _SplitPlan:
 
 
 def clear_plan_caches() -> None:
-    """Drop the memoised combine/split plans (call if memory is tight)."""
+    """Drop every memoised plan (call if memory is tight).
+
+    ``_TDOT_CACHE`` MUST be cleared with the other two: its entries hold
+    references to the same flat index maps, so clearing only combine/split
+    frees nothing.  Measured when it was missing: a chi=512 ladder grew past
+    24 GB and was OOM-killed, because TDVP changes the bond dimensions every
+    step and so mints a new plan signature every step.
+    """
     global _plan_cache_bytes
     _COMBINE_CACHE.clear()
     _SPLIT_CACHE.clear()
+    _TDOT_CACHE.clear()
     _plan_cache_bytes = 0
 
 
