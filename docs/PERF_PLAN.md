@@ -94,3 +94,9 @@ state. Suite + instrumented run in verification. Un-xfail after green.
 Note: _eig_truncate (DDMRG density-matrix targeting) has the same per-sector
 assumption on its diagonal blocks; its rho legs come from bunched pipes so it
 is safe today, but it should assert bunchedness.
+
+Verified 2026-08-31: suite green, both integrator xfails XPASS (un-xfailed),
+warm-up chi 64 -> 19 at identical energy -- the duplicated sectors were also
+inflating every warm-up bond, so the fix speeds up ALL ladders' warm-up and
+early steps, not just 1TDVP. Remaining: one xfail
+(test_one_site_conserves_the_bond_dimension) under --runxfail diagnosis.

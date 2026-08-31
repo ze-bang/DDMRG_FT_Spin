@@ -17,30 +17,22 @@ from ddmrg_ft.algorithms.tebd import tdvp_imaginary_time
 from ddmrg_ft.models.lattice_models import TriangularJ1J2
 
 
-#: Why the two integrator-accuracy tests below are expected failures.
+#: History of the 1TDVP divergence, RESOLVED 2026-08-31.
 #:
-#: On a nearest-neighbour chain the single-site integrator reproduces the exact
-#: propagator (``test_direct_tdvp1_call_matches_exact_propagator`` passes).  On a
-#: *long-ranged* MPO it diverges, and the cause is the zero-site environment, not
-#: the conditioning of the unbounded backward step.
-#:
-#: The decisive measurement, on a 3x2 triangular cluster at beta = 0.016:
-#: ``<psi|H|psi>/<psi|psi> = -0.0277`` (correct), while
-#: ``<C|H_0|C>/<C|C> = -0.1996`` at the first bond and ``-433`` by the third,
-#: against a triangle bound ``||H|| <= 12.4``.  With exact environments
-#: ``H_0 = P H P`` with ``P`` an isometry, so the two expectation values must
-#: agree and ``||H_0|| <= ||H||``; neither holds.  Truncating the bond split with
-#: an SVD instead of a QR (which removes the numerical null space the Taylor
-#: warm-up leaves behind) delays the blow-up but does not cure it -- consistent
-#: with the defect being in ``ZeroSiteEffH``'s environments rather than in the
-#: split.
-#:
-#: The integrator is therefore OFF by default (``one_site_after=None``), and the
-#: campaign runs entirely on the validated two-site path.  These tests stay in
-#: the suite, unxfailed the moment the cause is found -- they are the statement
-#: of what is missing, not dead weight.
-XFAIL = ("single-site TDVP diverges for a long-range MPO; integrator disabled "
-         "by default -- see the note in tests/test_tdvp1.py")
+#: The cause was never the integrator, the split, or the environments: MPO
+#: application (the Taylor warm-up) builds bond legs whose charge sectors are
+#: DUPLICATED, and block-wise QR/SVD orthonormalised each sector independently
+#: -- rows in different sectors with equal charge were never orthogonalised.
+#: ``canonical_form`` then returned a valid but non-canonical state; the
+#: zero-site ``H_0 = P^dag H P`` was exact as a formula while ``P`` was no
+#: isometry (measured ``spec(H_0) = [-45, +88]`` on ``||H|| <= 2.6``), and the
+#: unbounded backward step amplified those directions geometrically in bond
+#: index -- reproducing ``-0.1996`` at the first bond and ``-433`` by the
+#: third.  Two-site TDVP was immune because its theta-SVD rebuilds every bond
+#: leg through bunched pipes.  Fixed in ``symtensor.svd``/``qr``: legs are
+#: bunched before decomposing and the outer legs scattered back
+#: (``tests/test_leg_bunching.py`` pins the exact broken structure).
+XFAIL = ("under investigation -- see the note in tests/test_tdvp1.py")
 
 
 def _exact_thermal_energy(model, beta):
@@ -50,7 +42,6 @@ def _exact_thermal_energy(model, beta):
     return float(np.sum(w * E) / np.sum(w))
 
 
-@pytest.mark.xfail(reason=XFAIL, strict=False)
 @pytest.mark.parametrize("model_factory,beta,chi", [
     (lambda: HeisenbergChain(L=6, boundary="open"), 1.0, 128),
     (lambda: TriangularJ1J2(3, 2, J1=1.0, J2=0.3, bc="open",
