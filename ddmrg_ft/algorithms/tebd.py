@@ -317,6 +317,9 @@ def tdvp_imaginary_time(psi: MPS, H: MPO, tau: float, dtau: float = 0.05,
                 n = psi.get_T(0).norm()
                 psi.set_T(0, psi.get_T(0) / n)
                 log_norm += np.log(n)
+                if psi.norm != 1.0:
+                    log_norm += np.log(psi.norm)
+                    psi.norm = 1.0
             tau -= dw
             n_warm += 1
         if tau <= 1e-14:
@@ -345,6 +348,12 @@ def tdvp_imaginary_time(psi: MPS, H: MPO, tau: float, dtau: float = 0.05,
                 n = psi.get_T(0).norm()
                 psi.set_T(0, psi.get_T(0) / n)
                 log_norm += np.log(n)
+                if psi.norm != 1.0:
+                    # sub-calls (MPS.add's canonical_form, apply) may deposit a
+                    # factor into the norm ATTRIBUTE; fold it into log_norm so
+                    # <psi|psi> is exactly 1 after a normalised step
+                    log_norm += np.log(psi.norm)
+                    psi.norm = 1.0
             if callback is not None:
                 callback(step + 1, (step + 1) * dtau, psi, log_norm)
             continue

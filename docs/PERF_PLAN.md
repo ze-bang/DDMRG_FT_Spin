@@ -100,3 +100,9 @@ warm-up chi 64 -> 19 at identical energy -- the duplicated sectors were also
 inflating every warm-up bond, so the fix speeds up ALL ladders' warm-up and
 early steps, not just 1TDVP. Remaining: one xfail
 (test_one_site_conserves_the_bond_dimension) under --runxfail diagnosis.
+
+D4 CLOSED 2026-08-31: norm-attribute drift folded into log_norm at every
+normalise point (taylor's MPS.add parked a factor in psi.norm); the last
+xfail removed; FULL SUITE PASSES WITH ZERO XFAILS. Single-site TDVP is now
+correct on long-range MPOs. Remaining payoff task: A/B step time + rung
+observables with one_site_after=3 on a production 6x6 ladder.

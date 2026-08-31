@@ -64,7 +64,6 @@ def test_one_site_matches_two_site_when_nothing_truncates(model_factory, beta, c
     assert got[False] == pytest.approx(exact, rel=5e-3)
 
 
-@pytest.mark.xfail(reason=XFAIL, strict=False)
 def test_one_site_conserves_the_bond_dimension():
     model = TriangularJ1J2(3, 2, J1=1.0, J2=0.3, bc="open",
                            require_full_shells=False)

@@ -225,6 +225,12 @@ class ThermalLadder:
             n = self.psi.get_T(0).norm()
             self.psi.set_T(0, self.psi.get_T(0) / n)
             self.log_norm += float(np.log(n))
+            if self.psi.norm != 1.0:
+                # taylor_imaginary_step goes through MPS.add, whose
+                # canonical_form(normalize=True) parks a factor in the norm
+                # attribute; fold it into log_norm so <psi|psi> == 1 exactly
+                self.log_norm += float(np.log(self.psi.norm))
+                self.psi.norm = 1.0
             self.beta += 2.0 * dw
         if self.verbose:
             print(f"[ladder] warm-up: {self.warmup_steps} Taylor steps of "
