@@ -1,5 +1,9 @@
 # ddmrg_ft — finite-temperature spectral functions by purification + DDMRG
 
+> **Retired (December 2026).** This code is superseded by [DMRG_Spin](https://github.com/ze-bang/DMRG_Spin), which
+> includes this correction-vector engine (vendored, with two fixes) alongside TeNPy, block2 and ITensorMPS backends,
+> time evolution, purification and METTS, for any spin lattice. This repository is kept read-only for reference.
+
 Frequency-domain dynamical DMRG on a purified thermal state, with a
 symmetry-resolved block-sparse tensor engine written from scratch.
 
